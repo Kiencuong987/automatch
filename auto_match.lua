@@ -1,5 +1,5 @@
 -- aa_match/auto_match.lua
--- Language: Luau | Runtime: Roblox Client | Target: Anime Adventures (Lobby -> Match -> Replay + Control UI)
+-- Language: Luau | Runtime: Roblox Client | Target: Anime Adventures (Popups -> Equip Carrot -> Story Namek Act 1 + Auto Skip/Vote + Super Boost FPS + Control UI)
 
 if getgenv and getgenv()._AA_AutoMatchStop then
     pcall(getgenv()._AA_AutoMatchStop)
@@ -8,7 +8,10 @@ end
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 local VirtualUser = game:GetService("VirtualUser")
+local GuiService = game:GetService("GuiService")
+local Lighting = game:GetService("Lighting")
 local CoreGui = game:GetService("CoreGui")
 local Workspace = game:GetService("Workspace")
 
@@ -19,24 +22,35 @@ end
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
 local Config = {
-    Enabled = false, -- Toggle from UI (starts paused so you can confirm stage settings first)
+    Enabled = true,                -- Starts active; toggle ON/OFF anytime from UI
 
-    -- Stage settings (adjust in UI or here to match exact in-game stage ID)
+    -- Startup sequence (Steps 1 -> 3)
+    AutoDismissPopups = true,      -- Step 1 ("Được rồi") + Step 2 (wait 5s -> "Tôi hiểu") + Daily ("Nhận")
+    AutoEquipUnit = true,          -- Step 3: open Units ("Đơn vị") -> equip TargetUnit
+    TargetUnit = "Carrot",
+
+    -- Stage settings (Step 4: Story Namek Act 1)
     LobbyGroup = "Story",          -- "Story" | "Infinite" | "Raid" | "Challenge"
-    LevelId = "namek_level_1",     -- Target stage identifier
+    LevelId = "namek_level_1",     -- Namek Act 1
     Difficulty = "Normal",         -- "Normal" | "Hard"
     FriendsOnly = true,
     IsInfinite = false,
 
-    -- Match automation
+    -- Match automation (Step 5)
     AutoVoteStart = true,
+    AutoSkipWave = true,
     OnMatchEnd = "Replay",         -- "Replay" | "Lobby" | "Stop"
+
+    -- Performance (Default OFF as requested; toggle ON when needed)
+    SuperBoostFPS = false,
+
+    -- Timings & keybind
     LoopDelay = 0.75,
     PodSearchTimeout = 15,
+    NoticeWaitSeconds = 5.2,
     ToggleKey = Enum.KeyCode.RightShift,
 
     -- Remote names inside ReplicatedStorage.endpoints.client_to_server
-    -- Update here if a game patch renames any endpoint.
     Remotes = {
         EndpointsRoot = "endpoints",
         ClientToServer = "client_to_server",
@@ -44,6 +58,7 @@ local Config = {
         LockLevel = "request_lock_level",
         StartGame = "request_start_game",
         VoteStart = "vote_start",
+        SkipWaveCandidates = { "vote_wave_skip", "skip_wave", "request_skip_wave", "auto_skip_wave" },
         Replay = "request_replay",
         ReturnLobby = "teleport_back_to_lobby",
     },
@@ -55,9 +70,15 @@ local END_ACTIONS = { "Replay", "Lobby", "Stop" }
 
 local running = true
 local connections = {}
+local fpsConnections = {}
 local screenGui = nil
-local statusText = "Paused"
+local statusText = "Initializing..."
 local uiRefs = {}
+local startupDone = false
+local lastSkipAttempt = 0
+
+local savedLighting = nil
+local fpsBoostApplied = false
 
 local function trackConn(conn)
     if conn then
@@ -77,13 +98,253 @@ local function setStatus(text)
     end
 end
 
+local function isActive()
+    return running and Config.Enabled
+end
+
+local function normalizeText(str)
+    if type(str) ~= "string" then return "" end
+    local stripped = string.gsub(str, "<[^>]+>", "")
+    stripped = string.gsub(stripped, "%s+", " ")
+    stripped = string.match(stripped, "^%s*(.-)%s*$") or ""
+    return string.lower(stripped)
+end
+
+local function isGuiVisible(obj)
+    if not obj or not obj.Parent then return false end
+    local cur = obj
+    while cur do
+        if cur:IsA("ScreenGui") then
+            return cur.Enabled and cur ~= screenGui
+        elseif cur:IsA("GuiObject") then
+            if not cur.Visible then
+                return false
+            end
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function getButtonTexts(btn)
+    local texts = {}
+    if not btn then return texts end
+    if (btn:IsA("TextButton") or btn:IsA("TextBox")) and btn.Text and btn.Text ~= "" then
+        local norm = normalizeText(btn.Text)
+        if norm ~= "" then
+            table.insert(texts, norm)
+        end
+    end
+    for _, desc in ipairs(btn:GetDescendants()) do
+        if desc:IsA("TextLabel") and desc.Visible and desc.Text ~= "" then
+            local norm = normalizeText(desc.Text)
+            if norm ~= "" then
+                table.insert(texts, norm)
+            end
+        end
+    end
+    return texts
+end
+
+local function buttonMatchesExact(texts, ...)
+    local targets = { ... }
+    for _, t in ipairs(texts) do
+        for _, target in ipairs(targets) do
+            if t == target then
+                return true, t
+            end
+        end
+    end
+    return false, texts[1] or ""
+end
+
+local function buttonContainsAny(texts, ...)
+    local targets = { ... }
+    for _, t in ipairs(texts) do
+        for _, target in ipairs(targets) do
+            if string.find(t, target, 1, true) ~= nil then
+                return true, t
+            end
+        end
+    end
+    return false, texts[1] or ""
+end
+
+local function findVisibleButton(predicate, rootOverride)
+    local pg = rootOverride or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    for _, inst in ipairs(pg:GetDescendants()) do
+        if inst:IsA("GuiButton") and isGuiVisible(inst) then
+            local absSize = inst.AbsoluteSize
+            if absSize.X > 4 and absSize.Y > 4 then
+                local texts = getButtonTexts(inst)
+                local ok, matchedText = predicate(inst, texts[1] or "", texts)
+                if ok then
+                    return inst, matchedText or texts[1] or ""
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function clickGuiButton(btn)
+    if not btn or not btn.Parent then return false end
+    local fired = false
+
+    if getconnections then
+        for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+            pcall(function()
+                local sig = btn[sigName]
+                for _, conn in ipairs(getconnections(sig)) do
+                    if conn.Enabled and conn.Function then
+                        task.spawn(conn.Function)
+                        fired = true
+                    elseif conn.Fire then
+                        conn:Fire()
+                        fired = true
+                    end
+                end
+            end)
+        end
+    end
+
+    if not fired and firesignal then
+        pcall(function()
+            firesignal(btn.Activated)
+            fired = true
+        end)
+        pcall(function()
+            firesignal(btn.MouseButton1Click)
+            fired = true
+        end)
+    end
+
+    -- Fallback: synthetic click at button center via VirtualInputManager
+    if not fired and VirtualInputManager then
+        pcall(function()
+            local inset = GuiService:GetGuiInset()
+            local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+            local offsetY = (sg and sg.IgnoreGuiInset) and 0 or inset.Y
+            local pos = btn.AbsolutePosition
+            local size = btn.AbsoluteSize
+            local cx = pos.X + size.X * 0.5
+            local cy = pos.Y + size.Y * 0.5 + offsetY
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+            task.wait(0.04)
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+            fired = true
+        end)
+    end
+
+    return fired
+end
+
+-- Super Boost FPS (default OFF)
+local function optimizeObjectForFPS(inst)
+    if not Config.SuperBoostFPS then return end
+    if inst:IsA("ParticleEmitter")
+        or inst:IsA("Trail")
+        or inst:IsA("Smoke")
+        or inst:IsA("Fire")
+        or inst:IsA("Sparkles")
+        or inst:IsA("Beam")
+        or inst:IsA("Explosion") then
+        pcall(function() inst.Enabled = false end)
+    elseif inst:IsA("Decal") or inst:IsA("Texture") then
+        pcall(function() inst.Transparency = 1 end)
+    elseif inst:IsA("BasePart") then
+        pcall(function()
+            inst.CastShadow = false
+            inst.Material = Enum.Material.SmoothPlastic
+            inst.Reflectance = 0
+        end)
+    elseif inst:IsA("PostEffect") then
+        pcall(function() inst.Enabled = false end)
+    end
+end
+
+local function setSuperBoostFPS(enabled)
+    Config.SuperBoostFPS = enabled
+
+    if enabled then
+        if not savedLighting then
+            savedLighting = {
+                GlobalShadows = Lighting.GlobalShadows,
+                FogEnd = Lighting.FogEnd,
+                Brightness = Lighting.Brightness,
+            }
+        end
+
+        pcall(function()
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        end)
+        pcall(function()
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 9e9
+            Lighting.Brightness = 1
+        end)
+
+        local terrain = Workspace:FindFirstChildOfClass("Terrain")
+        if terrain then
+            pcall(function()
+                terrain.WaterWaveSize = 0
+                terrain.WaterWaveSpeed = 0
+                terrain.WaterReflectance = 0
+                terrain.WaterTransparency = 1
+            end)
+        end
+
+        for _, inst in ipairs(Lighting:GetDescendants()) do
+            optimizeObjectForFPS(inst)
+        end
+        for _, inst in ipairs(Workspace:GetDescendants()) do
+            optimizeObjectForFPS(inst)
+        end
+
+        if #fpsConnections == 0 then
+            table.insert(fpsConnections, Workspace.DescendantAdded:Connect(function(inst)
+                if Config.SuperBoostFPS then
+                    task.defer(optimizeObjectForFPS, inst)
+                end
+            end))
+            table.insert(fpsConnections, Lighting.DescendantAdded:Connect(function(inst)
+                if Config.SuperBoostFPS then
+                    task.defer(optimizeObjectForFPS, inst)
+                end
+            end))
+        end
+
+        fpsBoostApplied = true
+        log("Super Boost FPS: ON")
+    else
+        for _, conn in ipairs(fpsConnections) do
+            pcall(function() conn:Disconnect() end)
+        end
+        table.clear(fpsConnections)
+
+        if fpsBoostApplied and savedLighting then
+            pcall(function()
+                Lighting.GlobalShadows = savedLighting.GlobalShadows
+                Lighting.FogEnd = savedLighting.FogEnd
+                Lighting.Brightness = savedLighting.Brightness
+            end)
+            pcall(function()
+                settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+            end)
+        end
+        fpsBoostApplied = false
+        log("Super Boost FPS: OFF")
+    end
+end
+
 local function refreshUI()
     if uiRefs.ToggleBtn and uiRefs.ToggleBtn.Parent then
         if Config.Enabled then
-            uiRefs.ToggleBtn.Text = "AUTO MATCH: ON"
+            uiRefs.ToggleBtn.Text = "AUTO: ON"
             uiRefs.ToggleBtn.BackgroundColor3 = Color3.fromRGB(34, 150, 84)
         else
-            uiRefs.ToggleBtn.Text = "AUTO MATCH: OFF"
+            uiRefs.ToggleBtn.Text = "AUTO: OFF"
             uiRefs.ToggleBtn.BackgroundColor3 = Color3.fromRGB(165, 52, 58)
         end
     end
@@ -94,28 +355,27 @@ local function refreshUI()
             or Color3.fromRGB(220, 88, 92)
     end
 
-    if uiRefs.VoteBtn and uiRefs.VoteBtn.Parent then
-        uiRefs.VoteBtn.Text = Config.AutoVoteStart and "ON" or "OFF"
-        uiRefs.VoteBtn.BackgroundColor3 = Config.AutoVoteStart
-            and Color3.fromRGB(38, 128, 76)
-            or Color3.fromRGB(62, 66, 78)
+    local function styleToggle(btn, state)
+        if btn and btn.Parent then
+            btn.Text = state and "ON" or "OFF"
+            btn.BackgroundColor3 = state
+                and Color3.fromRGB(38, 128, 76)
+                or Color3.fromRGB(62, 66, 78)
+        end
     end
 
-    if uiRefs.FriendsBtn and uiRefs.FriendsBtn.Parent then
-        uiRefs.FriendsBtn.Text = Config.FriendsOnly and "ON" or "OFF"
-        uiRefs.FriendsBtn.BackgroundColor3 = Config.FriendsOnly
-            and Color3.fromRGB(38, 128, 76)
-            or Color3.fromRGB(62, 66, 78)
-    end
+    styleToggle(uiRefs.StartupBtn, Config.AutoDismissPopups or Config.AutoEquipUnit)
+    styleToggle(uiRefs.VoteBtn, Config.AutoVoteStart)
+    styleToggle(uiRefs.SkipBtn, Config.AutoSkipWave)
+    styleToggle(uiRefs.FriendsBtn, Config.FriendsOnly)
+    styleToggle(uiRefs.FpsBtn, Config.SuperBoostFPS)
 
     if uiRefs.ModeBtn and uiRefs.ModeBtn.Parent then
         uiRefs.ModeBtn.Text = Config.LobbyGroup
     end
-
     if uiRefs.DiffBtn and uiRefs.DiffBtn.Parent then
         uiRefs.DiffBtn.Text = Config.Difficulty
     end
-
     if uiRefs.EndBtn and uiRefs.EndBtn.Parent then
         uiRefs.EndBtn.Text = Config.OnMatchEnd
     end
@@ -127,16 +387,17 @@ local function stopScript()
     Config.Enabled = false
 
     for _, conn in ipairs(connections) do
-        pcall(function()
-            conn:Disconnect()
-        end)
+        pcall(function() conn:Disconnect() end)
     end
     table.clear(connections)
 
+    for _, conn in ipairs(fpsConnections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(fpsConnections)
+
     if screenGui then
-        pcall(function()
-            screenGui:Destroy()
-        end)
+        pcall(function() screenGui:Destroy() end)
         screenGui = nil
     end
 
@@ -204,14 +465,15 @@ local function buildUI()
     gui.Parent = parent
     screenGui = gui
 
-    local PANEL_W = 290
-    local HEADER_H = 34
-    local BODY_H = 278
+    local PANEL_W = 286
+    local HEADER_H = 32
+    local BODY_H = 266
+    local CONTENT_H = 358
 
     local main = Instance.new("Frame")
     main.Name = "MainPanel"
     main.Size = UDim2.new(0, PANEL_W, 0, HEADER_H + BODY_H)
-    main.Position = UDim2.new(0, 24, 0.5, -(HEADER_H + BODY_H) / 2)
+    main.Position = UDim2.new(0, 20, 0.5, -(HEADER_H + BODY_H) / 2)
     main.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
     main.BorderSizePixel = 0
     main.Active = true
@@ -241,77 +503,77 @@ local function buildUI()
 
     local statusDot = Instance.new("Frame")
     statusDot.Size = UDim2.new(0, 10, 0, 10)
-    statusDot.Position = UDim2.new(0, 12, 0.5, -5)
-    statusDot.BackgroundColor3 = Color3.fromRGB(220, 88, 92)
+    statusDot.Position = UDim2.new(0, 10, 0.5, -5)
+    statusDot.BackgroundColor3 = Color3.fromRGB(72, 220, 128)
     statusDot.BorderSizePixel = 0
     statusDot.Parent = header
     createCorner(statusDot, 99)
     uiRefs.StatusDot = statusDot
 
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -92, 1, 0)
-    title.Position = UDim2.new(0, 28, 0, 0)
+    title.Size = UDim2.new(1, -88, 1, 0)
+    title.Position = UDim2.new(0, 26, 0, 0)
     title.BackgroundTransparency = 1
     title.Text = "AA Auto Match"
     title.TextColor3 = Color3.fromRGB(235, 240, 248)
-    title.TextSize = 14
+    title.TextSize = 13
     title.Font = Enum.Font.GothamBold
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.Parent = header
 
     local minBtn = Instance.new("TextButton")
     minBtn.Size = UDim2.new(0, 24, 0, 22)
-    minBtn.Position = UDim2.new(1, -56, 0.5, -11)
+    minBtn.Position = UDim2.new(1, -54, 0.5, -11)
     minBtn.BackgroundColor3 = Color3.fromRGB(48, 52, 64)
     minBtn.Text = "-"
     minBtn.TextColor3 = Color3.fromRGB(230, 235, 242)
-    minBtn.TextSize = 15
+    minBtn.TextSize = 14
     minBtn.Font = Enum.Font.GothamBold
-    minBtn.AutoButtonColor = true
     minBtn.Parent = header
     createCorner(minBtn, 5)
 
     local closeBtn = Instance.new("TextButton")
     closeBtn.Size = UDim2.new(0, 24, 0, 22)
-    closeBtn.Position = UDim2.new(1, -28, 0.5, -11)
+    closeBtn.Position = UDim2.new(1, -27, 0.5, -11)
     closeBtn.BackgroundColor3 = Color3.fromRGB(150, 48, 54)
     closeBtn.Text = "X"
     closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
     closeBtn.TextSize = 12
     closeBtn.Font = Enum.Font.GothamBold
-    closeBtn.AutoButtonColor = true
     closeBtn.Parent = header
     createCorner(closeBtn, 5)
 
-    -- Body container
-    local body = Instance.new("Frame")
+    -- Scrollable Body (fits PC & mobile landscape)
+    local body = Instance.new("ScrollingFrame")
     body.Name = "Body"
-    body.Size = UDim2.new(1, -20, 0, BODY_H - 12)
-    body.Position = UDim2.new(0, 10, 0, HEADER_H + 8)
+    body.Size = UDim2.new(1, -14, 0, BODY_H - 10)
+    body.Position = UDim2.new(0, 7, 0, HEADER_H + 6)
+    body.CanvasSize = UDim2.new(0, 0, 0, CONTENT_H)
+    body.ScrollBarThickness = 3
+    body.ScrollBarImageColor3 = Color3.fromRGB(90, 98, 120)
     body.BackgroundTransparency = 1
+    body.BorderSizePixel = 0
     body.Parent = main
 
-    -- Master toggle button
     local toggleBtn = Instance.new("TextButton")
-    toggleBtn.Size = UDim2.new(1, 0, 0, 36)
-    toggleBtn.Position = UDim2.new(0, 0, 0, 0)
-    toggleBtn.BackgroundColor3 = Color3.fromRGB(165, 52, 58)
-    toggleBtn.Text = "AUTO MATCH: OFF"
+    toggleBtn.Size = UDim2.new(1, -6, 0, 34)
+    toggleBtn.Position = UDim2.new(0, 3, 0, 0)
+    toggleBtn.BackgroundColor3 = Color3.fromRGB(34, 150, 84)
+    toggleBtn.Text = "AUTO: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
     toggleBtn.TextSize = 14
     toggleBtn.Font = Enum.Font.GothamBold
-    toggleBtn.AutoButtonColor = true
     toggleBtn.Parent = body
     createCorner(toggleBtn, 6)
     uiRefs.ToggleBtn = toggleBtn
 
     local statusLabel = Instance.new("TextLabel")
-    statusLabel.Size = UDim2.new(1, 0, 0, 18)
-    statusLabel.Position = UDim2.new(0, 0, 0, 40)
+    statusLabel.Size = UDim2.new(1, -6, 0, 18)
+    statusLabel.Position = UDim2.new(0, 3, 0, 38)
     statusLabel.BackgroundTransparency = 1
     statusLabel.Text = "Status: " .. statusText
     statusLabel.TextColor3 = Color3.fromRGB(165, 174, 192)
-    statusLabel.TextSize = 12
+    statusLabel.TextSize = 11
     statusLabel.Font = Enum.Font.Gotham
     statusLabel.TextXAlignment = Enum.TextXAlignment.Left
     statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
@@ -320,13 +582,13 @@ local function buildUI()
 
     local function addRow(yOffset, labelText)
         local row = Instance.new("Frame")
-        row.Size = UDim2.new(1, 0, 0, 26)
-        row.Position = UDim2.new(0, 0, 0, yOffset)
+        row.Size = UDim2.new(1, -6, 0, 24)
+        row.Position = UDim2.new(0, 3, 0, yOffset)
         row.BackgroundTransparency = 1
         row.Parent = body
 
         local lbl = Instance.new("TextLabel")
-        lbl.Size = UDim2.new(0.48, 0, 1, 0)
+        lbl.Size = UDim2.new(0.5, 0, 1, 0)
         lbl.BackgroundTransparency = 1
         lbl.Text = labelText
         lbl.TextColor3 = Color3.fromRGB(210, 216, 228)
@@ -338,66 +600,67 @@ local function buildUI()
         return row
     end
 
-    local function addCycleButton(row, initialText)
+    local function addBtn(row, initialText)
         local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(0.52, 0, 1, 0)
-        btn.Position = UDim2.new(0.48, 0, 0, 0)
+        btn.Size = UDim2.new(0.5, 0, 1, 0)
+        btn.Position = UDim2.new(0.5, 0, 0, 0)
         btn.BackgroundColor3 = Color3.fromRGB(45, 50, 62)
         btn.Text = initialText
         btn.TextColor3 = Color3.fromRGB(240, 244, 250)
         btn.TextSize = 12
         btn.Font = Enum.Font.GothamSemibold
-        btn.AutoButtonColor = true
         btn.Parent = row
         createCorner(btn, 5)
         return btn
     end
 
-    -- Row 1: Lobby Mode
-    local modeRow = addRow(66, "Lobby Mode")
-    local modeBtn = addCycleButton(modeRow, Config.LobbyGroup)
+    local function addBox(row, initialText, placeholder)
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(0.5, 0, 1, 0)
+        box.Position = UDim2.new(0.5, 0, 0, 0)
+        box.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
+        box.Text = initialText
+        box.PlaceholderText = placeholder
+        box.TextColor3 = Color3.fromRGB(240, 244, 250)
+        box.PlaceholderColor3 = Color3.fromRGB(120, 126, 140)
+        box.TextSize = 12
+        box.Font = Enum.Font.Gotham
+        box.ClearTextOnFocus = false
+        box.Parent = row
+        createCorner(box, 5)
+        return box
+    end
+
+    local modeBtn = addBtn(addRow(60, "Lobby Mode"), Config.LobbyGroup)
     uiRefs.ModeBtn = modeBtn
 
-    -- Row 2: Level ID input
-    local levelRow = addRow(98, "Level ID")
-    local levelBox = Instance.new("TextBox")
-    levelBox.Size = UDim2.new(0.52, 0, 1, 0)
-    levelBox.Position = UDim2.new(0.48, 0, 0, 0)
-    levelBox.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
-    levelBox.Text = Config.LevelId
-    levelBox.PlaceholderText = "stage_id"
-    levelBox.TextColor3 = Color3.fromRGB(240, 244, 250)
-    levelBox.PlaceholderColor3 = Color3.fromRGB(120, 126, 140)
-    levelBox.TextSize = 12
-    levelBox.Font = Enum.Font.Gotham
-    levelBox.ClearTextOnFocus = false
-    levelBox.Parent = levelRow
-    createCorner(levelBox, 5)
-
-    -- Row 3: Difficulty
-    local diffRow = addRow(130, "Difficulty")
-    local diffBtn = addCycleButton(diffRow, Config.Difficulty)
+    local levelBox = addBox(addRow(88, "Level ID"), Config.LevelId, "namek_level_1")
+    local diffBtn = addBtn(addRow(116, "Difficulty"), Config.Difficulty)
     uiRefs.DiffBtn = diffBtn
 
-    -- Row 4: On Match End
-    local endRow = addRow(162, "On Match End")
-    local endBtn = addCycleButton(endRow, Config.OnMatchEnd)
+    local endBtn = addBtn(addRow(144, "On Match End"), Config.OnMatchEnd)
     uiRefs.EndBtn = endBtn
 
-    -- Row 5: Auto Vote Start
-    local voteRow = addRow(194, "Auto Vote Start")
-    local voteBtn = addCycleButton(voteRow, Config.AutoVoteStart and "ON" or "OFF")
+    local startupBtn = addBtn(addRow(172, "Auto Setup + Equip"), "ON")
+    uiRefs.StartupBtn = startupBtn
+
+    local unitBox = addBox(addRow(200, "Target Unit"), Config.TargetUnit, "Carrot")
+
+    local voteBtn = addBtn(addRow(228, "Auto Vote Start"), "ON")
     uiRefs.VoteBtn = voteBtn
 
-    -- Row 6: Friends Only
-    local friendsRow = addRow(226, "Friends Only")
-    local friendsBtn = addCycleButton(friendsRow, Config.FriendsOnly and "ON" or "OFF")
+    local skipBtn = addBtn(addRow(256, "Auto Skip Wave"), "ON")
+    uiRefs.SkipBtn = skipBtn
+
+    local friendsBtn = addBtn(addRow(284, "Friends Only"), "ON")
     uiRefs.FriendsBtn = friendsBtn
 
-    -- Footer hint
+    local fpsBtn = addBtn(addRow(312, "Super Boost FPS"), "OFF")
+    uiRefs.FpsBtn = fpsBtn
+
     local hint = Instance.new("TextLabel")
-    hint.Size = UDim2.new(1, 0, 0, 16)
-    hint.Position = UDim2.new(0, 0, 0, 254)
+    hint.Size = UDim2.new(1, -6, 0, 16)
+    hint.Position = UDim2.new(0, 3, 0, 340)
     hint.BackgroundTransparency = 1
     hint.Text = "RightShift: Show/Hide UI"
     hint.TextColor3 = Color3.fromRGB(122, 130, 148)
@@ -406,7 +669,7 @@ local function buildUI()
     hint.TextXAlignment = Enum.TextXAlignment.Center
     hint.Parent = body
 
-    -- Button handlers
+    -- Handlers
     trackConn(toggleBtn.MouseButton1Click:Connect(function()
         Config.Enabled = not Config.Enabled
         Config.IsInfinite = (Config.LobbyGroup == "Infinite")
@@ -435,6 +698,16 @@ local function buildUI()
         end
     end))
 
+    trackConn(unitBox.FocusLost:Connect(function()
+        local trimmed = string.gsub(unitBox.Text, "^%s*(.-)%s*$", "%1")
+        if trimmed ~= "" then
+            Config.TargetUnit = trimmed
+            startupDone = false
+        else
+            unitBox.Text = Config.TargetUnit
+        end
+    end))
+
     trackConn(diffBtn.MouseButton1Click:Connect(function()
         Config.Difficulty = cycleOption(DIFFICULTIES, Config.Difficulty)
         refreshUI()
@@ -445,13 +718,31 @@ local function buildUI()
         refreshUI()
     end))
 
+    trackConn(startupBtn.MouseButton1Click:Connect(function()
+        local nextVal = not (Config.AutoDismissPopups or Config.AutoEquipUnit)
+        Config.AutoDismissPopups = nextVal
+        Config.AutoEquipUnit = nextVal
+        if nextVal then startupDone = false end
+        refreshUI()
+    end))
+
     trackConn(voteBtn.MouseButton1Click:Connect(function()
         Config.AutoVoteStart = not Config.AutoVoteStart
         refreshUI()
     end))
 
+    trackConn(skipBtn.MouseButton1Click:Connect(function()
+        Config.AutoSkipWave = not Config.AutoSkipWave
+        refreshUI()
+    end))
+
     trackConn(friendsBtn.MouseButton1Click:Connect(function()
         Config.FriendsOnly = not Config.FriendsOnly
+        refreshUI()
+    end))
+
+    trackConn(fpsBtn.MouseButton1Click:Connect(function()
+        setSuperBoostFPS(not Config.SuperBoostFPS)
         refreshUI()
     end))
 
@@ -514,8 +805,231 @@ local function buildUI()
     refreshUI()
 end
 
-local function isActive()
-    return running and Config.Enabled
+-- Step 1 & 2: Dismiss Update Log ("Được rồi") -> wait 5s -> Notice ("Tôi hiểu") -> Daily ("Nhận")
+local function handleStartupPopups()
+    if not Config.AutoDismissPopups then return end
+
+    -- Step 1: Click green "Được rồi" / "Okay" button (Image 1)
+    local okWaitDeadline = os.clock() + 2.0
+    while isActive() and os.clock() < okWaitDeadline do
+        local okBtn = findVisibleButton(function(_, _, texts)
+            return buttonMatchesExact(texts, "được rồi", "duoc roi", "okay", "ok")
+        end)
+        if okBtn then
+            setStatus("Step 1: Clicking 'Được rồi'...")
+            log("Step 1: Clicking Update Log confirm button.")
+            clickGuiButton(okBtn)
+            task.wait(0.6)
+            break
+        end
+        task.wait(0.25)
+    end
+
+    if not isActive() then return end
+
+    -- Step 2: Notice popup countdown 5s ("Tôi hiểu (5)" -> "Tôi hiểu") (Images 2 & 3)
+    local detectDeadline = os.clock() + 2.5
+    local countdownDeadline = nil
+    local sawCountdownAt = nil
+    while isActive() do
+        local understandBtn, txt = findVisibleButton(function(_, _, texts)
+            return buttonContainsAny(texts, "tôi hiểu", "toi hieu", "i understand")
+        end)
+
+        if understandBtn then
+            if not countdownDeadline then
+                countdownDeadline = os.clock() + 8.0
+            end
+            local hasDigits = string.find(txt, "%d") ~= nil
+            if not hasDigits then
+                setStatus("Step 2: Clicking 'Tôi hiểu'...")
+                log("Step 2: Clicking Notice 'Tôi hiểu' button.")
+                clickGuiButton(understandBtn)
+                task.wait(0.6)
+                break
+            else
+                if not sawCountdownAt then
+                    sawCountdownAt = os.clock()
+                    setStatus("Step 2: Waiting 5s for Notice...")
+                    log("Step 2: Notice detected (%s), waiting countdown...", txt)
+                elseif (os.clock() - sawCountdownAt) >= Config.NoticeWaitSeconds then
+                    clickGuiButton(understandBtn)
+                    task.wait(0.6)
+                    break
+                end
+            end
+        else
+            if countdownDeadline and os.clock() >= countdownDeadline then
+                break
+            elseif not countdownDeadline and os.clock() >= detectDeadline then
+                break
+            end
+        end
+
+        if countdownDeadline and os.clock() >= countdownDeadline then
+            break
+        end
+        task.wait(0.25)
+    end
+
+    if not isActive() then return end
+
+    -- Bonus (Image 4): Daily reward "Nhận" / "Claim" if present
+    local claimDeadline = os.clock() + 1.5
+    while isActive() and os.clock() < claimDeadline do
+        local claimBtn = findVisibleButton(function(btn, _, texts)
+            if not buttonMatchesExact(texts, "nhận", "nhan", "claim") then
+                return false
+            end
+            local anc = btn.Parent
+            while anc and anc:IsA("GuiObject") do
+                for _, child in ipairs(anc:GetChildren()) do
+                    if child:IsA("TextLabel") then
+                        local lt = normalizeText(child.Text)
+                        if string.find(lt, "đăng nhập", 1, true)
+                            or string.find(lt, "phần thưởng", 1, true)
+                            or string.find(lt, "daily", 1, true)
+                            or string.find(lt, "reward", 1, true) then
+                            return true
+                        end
+                    end
+                end
+                anc = anc.Parent
+            end
+            return false
+        end)
+        if claimBtn then
+            setStatus("Claiming daily reward...")
+            log("Claiming daily login reward.")
+            clickGuiButton(claimBtn)
+            task.wait(0.5)
+            break
+        end
+        task.wait(0.25)
+    end
+end
+
+-- Step 3: Equip TargetUnit ("Carrot") via Collection UI (Images 5 & 6)
+local function isCollectionOpen()
+    local unequipAll = findVisibleButton(function(_, _, texts)
+        return buttonContainsAny(texts, "bỏ trang bị tất cả", "unequip all")
+    end)
+    return unequipAll ~= nil
+end
+
+local function closeCollectionUI()
+    local closeX = findVisibleButton(function(btn, _, texts)
+        if not buttonMatchesExact(texts, "x") then return false end
+        local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+        if not sg then return false end
+        for _, d in ipairs(sg:GetDescendants()) do
+            if d:IsA("TextLabel") and string.find(normalizeText(d.Text), "collection", 1, true) then
+                return true
+            end
+        end
+        return false
+    end)
+    if closeX then
+        clickGuiButton(closeX)
+        task.wait(0.3)
+        return
+    end
+    local unitsBtn = findVisibleButton(function(_, _, texts)
+        return buttonMatchesExact(texts, "đơn vị", "don vi", "units")
+    end)
+    if unitsBtn and isCollectionOpen() then
+        clickGuiButton(unitsBtn)
+        task.wait(0.3)
+    end
+end
+
+local function handleEquipUnit()
+    if not Config.AutoEquipUnit then return end
+
+    local targetLower = normalizeText(Config.TargetUnit)
+    if targetLower == "" then return end
+
+    setStatus("Step 3: Opening Units (" .. Config.TargetUnit .. ")...")
+    log("Step 3: Checking/equipping unit '%s'...", Config.TargetUnit)
+
+    if not isCollectionOpen() then
+        local unitsBtn = findVisibleButton(function(_, _, texts)
+            return buttonMatchesExact(texts, "đơn vị", "don vi", "units")
+        end)
+        if unitsBtn then
+            clickGuiButton(unitsBtn)
+            local openDeadline = os.clock() + 3.0
+            while isActive() and os.clock() < openDeadline do
+                if isCollectionOpen() then break end
+                task.wait(0.2)
+            end
+        else
+            log("Step 3: 'Đơn vị' / 'Units' button not found.")
+        end
+    end
+
+    if not isActive() then return end
+
+    -- Find the unit card button containing TargetUnit name inside Collection
+    local cardBtn = nil
+    local cardDeadline = os.clock() + 3.0
+    while isActive() and os.clock() < cardDeadline do
+        cardBtn = findVisibleButton(function(btn, _, texts)
+            if buttonContainsAny(texts, "bỏ trang bị", "unequip") then
+                return false
+            end
+            if buttonContainsAny(texts, targetLower) then
+                local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+                if sg then
+                    for _, d in ipairs(sg:GetDescendants()) do
+                        if d:IsA("TextLabel") and string.find(normalizeText(d.Text), "collection", 1, true) then
+                            return true
+                        end
+                    end
+                end
+            end
+            return false
+        end)
+        if cardBtn then break end
+        task.wait(0.25)
+    end
+
+    if not cardBtn then
+        log("Step 3: Unit card '%s' not found in Collection.", Config.TargetUnit)
+        closeCollectionUI()
+        return
+    end
+
+    clickGuiButton(cardBtn)
+    task.wait(0.35)
+
+    -- Wait for "Trang bị" / "Equip" or "Bỏ trang bị" / "Unequip"
+    local actionDeadline = os.clock() + 2.5
+    while isActive() and os.clock() < actionDeadline do
+        local alreadyBtn = findVisibleButton(function(_, _, texts)
+            return buttonMatchesExact(texts, "bỏ trang bị", "bo trang bi", "unequip")
+        end)
+        if alreadyBtn then
+            setStatus(Config.TargetUnit .. " already equipped")
+            log("Step 3: '%s' is already equipped.", Config.TargetUnit)
+            break
+        end
+
+        local equipBtn = findVisibleButton(function(_, _, texts)
+            return buttonMatchesExact(texts, "trang bị", "trang bi", "equip")
+        end)
+        if equipBtn then
+            setStatus("Equipping " .. Config.TargetUnit .. "...")
+            log("Step 3: Clicking 'Trang bị' / 'Equip' for '%s'.", Config.TargetUnit)
+            clickGuiButton(equipBtn)
+            task.wait(0.45)
+            break
+        end
+
+        task.wait(0.2)
+    end
+
+    closeCollectionUI()
 end
 
 local function getCharacterRoot()
@@ -571,7 +1085,6 @@ local function enterPod(pod, door, owner)
     local _, root = getCharacterRoot()
     if not root or not door or not isActive() then return false end
 
-    -- Try direct touch / CFrame entry
     root.CFrame = door.CFrame * CFrame.new(0, 2, 0)
     if firetouchinterest then
         pcall(function()
@@ -581,7 +1094,6 @@ local function enterPod(pod, door, owner)
         end)
     end
 
-    -- Fallback: try join remote with pod name if present
     if isActive() and owner and owner.Value ~= LocalPlayer then
         local joinRemote = getEndpoint(Config.Remotes.JoinLobby)
         if joinRemote then
@@ -600,6 +1112,14 @@ local function enterPod(pod, door, owner)
 end
 
 local function handleLobby()
+    if not startupDone then
+        handleStartupPopups()
+        if not isActive() then return end
+        handleEquipUnit()
+        startupDone = true
+        if not isActive() then return end
+    end
+
     setStatus("Lobby: searching " .. Config.LobbyGroup .. " pod...")
     log("In lobby — searching for %s pod...", Config.LobbyGroup)
     local pod, door, owner
@@ -698,9 +1218,47 @@ local function isResultsVisible()
     return false
 end
 
+local function trySkipWave()
+    if not Config.AutoSkipWave then return end
+    local now = os.clock()
+    if (now - lastSkipAttempt) < 1.5 then return end
+    lastSkipAttempt = now
+
+    for _, remoteName in ipairs(Config.Remotes.SkipWaveCandidates) do
+        local r = getEndpoint(remoteName)
+        if r then
+            invokeOrFire(r)
+        end
+    end
+
+    local skipBtn = findVisibleButton(function(btn, _, texts)
+        if buttonMatchesExact(texts, "skip", "skip wave", "bỏ qua", "bo qua", "bỏ qua đợt") then
+            return true
+        end
+        if buttonMatchesExact(texts, "yes", "có", "co") then
+            local anc = btn.Parent
+            while anc and anc:IsA("GuiObject") do
+                for _, d in ipairs(anc:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Visible then
+                        local lt = normalizeText(d.Text)
+                        if string.find(lt, "skip", 1, true) or string.find(lt, "bỏ qua", 1, true) then
+                            return true
+                        end
+                    end
+                end
+                anc = anc.Parent
+            end
+        end
+        return false
+    end)
+    if skipBtn then
+        clickGuiButton(skipBtn)
+    end
+end
+
 local function handleMatch()
     setStatus("In match: monitoring...")
-    log("In match — monitoring vote/results state.")
+    log("In match — monitoring vote/skip/results state.")
     local voted = false
 
     while isActive() and not isInLobby() do
@@ -710,10 +1268,23 @@ local function handleMatch()
                 local ok = invokeOrFire(voteRemote)
                 if ok then
                     voted = true
-                    setStatus("In match (voted)")
+                    setStatus("In match (voted start)")
                     log("Voted to start wave.")
                 end
             end
+            if not voted then
+                local startBtn = findVisibleButton(function(_, _, texts)
+                    return buttonMatchesExact(texts, "start", "bắt đầu", "bat dau", "vote start")
+                end)
+                if startBtn then
+                    clickGuiButton(startBtn)
+                    voted = true
+                end
+            end
+        end
+
+        if Config.AutoSkipWave then
+            trySkipWave()
         end
 
         if isResultsVisible() then
@@ -750,7 +1321,7 @@ local function handleMatch()
 end
 
 buildUI()
-log("UI Ready (Mode=%s, Level=%s, OnMatchEnd=%s)", Config.LobbyGroup, Config.LevelId, Config.OnMatchEnd)
+log("Loaded (Mode=%s, Level=%s, Unit=%s, BoostFPS=%s)", Config.LobbyGroup, Config.LevelId, Config.TargetUnit, tostring(Config.SuperBoostFPS))
 
 while running do
     if Config.Enabled then
