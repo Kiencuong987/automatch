@@ -1,29 +1,44 @@
 local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
 local plr = game:GetService("Players").LocalPlayer
 local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 local req = request or http_request or (syn and syn.request) or (http and http.request)
 
-if root and req then
-    local p = root.Position
-    local body = HttpService:JSONEncode({
-        label = tostring(game.PlaceId),
-        x = p.X,
-        y = p.Y,
-        z = p.Z,
-    })
+local function notify(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 4 })
+    end)
+    print("[" .. title .. "]", text)
+end
 
-    for _, url in ipairs({ "http://192.168.2.8:8765/pos", "http://127.0.0.1:8765/pos" }) do
-        local ok, res = pcall(function()
-            return req({
-                Url = url,
-                Method = "POST",
-                Headers = { ["Content-Type"] = "application/json" },
-                Body = body,
-            })
-        end)
-        if ok and res and (res.StatusCode == 200 or res.Success) then
-            print("Sent pos:", p)
-            break
-        end
-    end
+if not root then
+    notify("Pos Error", "Khong thay HumanoidRootPart")
+    return
+end
+if not req then
+    notify("Pos Error", "Executor khong ho tro request()")
+    return
+end
+
+local p = root.Position
+local body = HttpService:JSONEncode({
+    label = tostring(game.PlaceId),
+    x = p.X,
+    y = p.Y,
+    z = p.Z,
+})
+
+local ok, res = pcall(function()
+    return req({
+        Url = "https://ntfy.sh/aa_pos_kiencuong987_4b9c2e8a",
+        Method = "POST",
+        Headers = { ["Content-Type"] = "text/plain" },
+        Body = body,
+    })
+end)
+
+if ok and res and (res.StatusCode == 200 or res.Success) then
+    notify("Pos Sent", string.format("%.1f, %.1f, %.1f", p.X, p.Y, p.Z))
+else
+    notify("Pos Failed", tostring(res and res.StatusCode or res))
 end
