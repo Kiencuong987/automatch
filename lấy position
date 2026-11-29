@@ -1,0 +1,29 @@
+local HttpService = game:GetService("HttpService")
+local plr = game:GetService("Players").LocalPlayer
+local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+local req = request or http_request or (syn and syn.request) or (http and http.request)
+
+if root and req then
+    local p = root.Position
+    local body = HttpService:JSONEncode({
+        label = tostring(game.PlaceId),
+        x = p.X,
+        y = p.Y,
+        z = p.Z,
+    })
+
+    for _, url in ipairs({ "http://192.168.2.8:8765/pos", "http://127.0.0.1:8765/pos" }) do
+        local ok, res = pcall(function()
+            return req({
+                Url = url,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = body,
+            })
+        end)
+        if ok and res and (res.StatusCode == 200 or res.Success) then
+            print("Sent pos:", p)
+            break
+        end
+    end
+end
