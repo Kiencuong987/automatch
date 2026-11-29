@@ -48,13 +48,17 @@ local Config = {
     PlaceRadius = 8,
     MaxPlaceUnits = 6,
     MaxUpgrade = 0,                -- 0 = Max
-    AutoPlayDelay = 1.0,
+    AutoPlayDelay = 0.25,
 
     -- Performance (Default OFF as requested; toggle ON when needed)
     SuperBoostFPS = false,
 
+    -- Cross-server persistence (Replay / Lobby -> Match server hop)
+    AutoQueueOnTeleport = true,
+    ScriptUrl = "https://raw.githubusercontent.com/Kiencuong987/automatch/main/auto_match.lua",
+
     -- Timings & keybind
-    LoopDelay = 0.75,
+    LoopDelay = 0.25,
     PodSearchTimeout = 15,
     NoticeWaitSeconds = 5.2,
     ToggleKey = Enum.KeyCode.RightShift,
@@ -75,6 +79,21 @@ local Config = {
     },
 }
 
+if getgenv and type(getgenv()._AA_QueuedConfig) == "table" then
+    local q = getgenv()._AA_QueuedConfig
+    for k, v in pairs(q) do
+        if k == "AnchorX" or k == "AnchorY" or k == "AnchorZ" then
+            -- handled below
+        elseif Config[k] ~= nil then
+            Config[k] = v
+        end
+    end
+    if type(q.AnchorX) == "number" and type(q.AnchorY) == "number" and type(q.AnchorZ) == "number" then
+        Config.AnchorPosition = Vector3.new(q.AnchorX, q.AnchorY, q.AnchorZ)
+    end
+    getgenv()._AA_QueuedConfig = nil
+end
+
 local LOBBY_GROUPS = { "Story", "Infinite", "Raid", "Challenge" }
 local DIFFICULTIES = { "Normal", "Hard" }
 local END_ACTIONS = { "Replay", "Lobby", "Stop" }
@@ -88,12 +107,16 @@ local screenGui = nil
 local statusText = "Initializing..."
 local uiRefs = {}
 local startupDone = false
+local teleportQueued = false
 local lastSkipAttempt = 0
 local lastAutoPlayAttempt = 0
 local cachedMatchSpots = nil
 local cachedWorkingUnitId = nil
+local cachedYenLabel = nil
 local spotCursor = 1
 local maxedUnits = setmetatable({}, { __mode = "k" })
+local failedUpgradeYen = setmetatable({}, { __mode = "k" })
+local unitRetryAfter = setmetatable({}, { __mode = "k" })
 
 local savedLighting = nil
 local fpsBoostApplied = false
@@ -603,6 +626,7 @@ local function refreshUI()
     styleToggle(uiRefs.SkipBtn, Config.AutoSkipWave)
     styleToggle(uiRefs.FriendsBtn, Config.FriendsOnly)
     styleToggle(uiRefs.FpsBtn, Config.SuperBoostFPS)
+    styleToggle(uiRefs.TeleportBtn, Config.AutoQueueOnTeleport)
 
     if uiRefs.ModeBtn and uiRefs.ModeBtn.Parent then
         uiRefs.ModeBtn.Text = Config.LobbyGroup
@@ -652,6 +676,102 @@ if getgenv then
     getgenv()._AA_AutoMatchStop = stopScript
 end
 
+local function getQueueTeleportFn()
+    return queue_on_teleport
+        or queueonteleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+end
+
+local function queueScriptForTeleport(reason)
+    if teleportQueued or not running or not Config.Enabled or not Config.AutoQueueOnTeleport then
+        return false
+    end
+    local qfn = getQueueTeleportFn()
+    if not qfn then
+        log("Teleport queue unavailable on this executor.")
+        return false
+    end
+
+    local anchor = Config.AnchorPosition
+    local payload = string.format([[
+if not game:IsLoaded() then game.Loaded:Wait() end
+task.wait(1.5)
+if getgenv then
+    getgenv()._AA_QueuedConfig = {
+        Enabled = %s,
+        AutoDismissPopups = %s,
+        AutoEquipUnit = %s,
+        TargetUnit = %q,
+        LobbyGroup = %q,
+        LevelId = %q,
+        Difficulty = %q,
+        FriendsOnly = %s,
+        IsInfinite = %s,
+        AutoVoteStart = %s,
+        AutoSkipWave = %s,
+        OnMatchEnd = %q,
+        AutoPlace = %s,
+        AutoUpgrade = %s,
+        PlaceRadius = %s,
+        MaxPlaceUnits = %d,
+        MaxUpgrade = %d,
+        SuperBoostFPS = %s,
+        AutoQueueOnTeleport = %s,
+        AnchorX = %.4f,
+        AnchorY = %.4f,
+        AnchorZ = %.4f,
+    }
+end
+local url = %q
+for i = 1, 3 do
+    local ok, src = pcall(function() return game:HttpGet(url) end)
+    if ok and type(src) == "string" and #src > 100 then
+        local fn = loadstring(src)
+        if fn then
+            fn()
+            break
+        end
+    end
+    task.wait(2)
+end
+]],
+        tostring(Config.Enabled),
+        tostring(Config.AutoDismissPopups),
+        tostring(Config.AutoEquipUnit),
+        tostring(Config.TargetUnit),
+        tostring(Config.LobbyGroup),
+        tostring(Config.LevelId),
+        tostring(Config.Difficulty),
+        tostring(Config.FriendsOnly),
+        tostring(Config.IsInfinite),
+        tostring(Config.AutoVoteStart),
+        tostring(Config.AutoSkipWave),
+        tostring(Config.OnMatchEnd),
+        tostring(Config.AutoPlace),
+        tostring(Config.AutoUpgrade),
+        tostring(Config.PlaceRadius),
+        Config.MaxPlaceUnits,
+        Config.MaxUpgrade,
+        tostring(Config.SuperBoostFPS),
+        tostring(Config.AutoQueueOnTeleport),
+        anchor.X,
+        anchor.Y,
+        anchor.Z,
+        tostring(Config.ScriptUrl)
+    )
+
+    local ok, err = pcall(qfn, payload)
+    if ok then
+        teleportQueued = true
+        log("Queued script for next server (%s).", tostring(reason or "teleport"))
+        return true
+    else
+        log("queue_on_teleport failed: %s", tostring(err))
+        return false
+    end
+end
+
 -- Anti-AFK listener
 trackConn(LocalPlayer.Idled:Connect(function()
     if not running then return end
@@ -659,6 +779,15 @@ trackConn(LocalPlayer.Idled:Connect(function()
         VirtualUser:CaptureController()
         VirtualUser:ClickButton2(Vector2.new(0, 0))
     end)
+end))
+
+-- Re-queue automatically whenever Roblox teleports between Lobby <-> Match servers
+trackConn(LocalPlayer.OnTeleport:Connect(function(teleportState)
+    if teleportState == Enum.TeleportState.Started or teleportState == Enum.TeleportState.InProgress then
+        queueScriptForTeleport("OnTeleport")
+    elseif teleportState == Enum.TeleportState.Failed then
+        teleportQueued = false
+    end
 end))
 
 local function cycleOption(list, current)
@@ -709,7 +838,7 @@ local function buildUI()
     local PANEL_W = 286
     local HEADER_H = 32
     local BODY_H = 266
-    local CONTENT_H = 498
+    local CONTENT_H = 526
 
     local main = Instance.new("Frame")
     main.Name = "MainPanel"
@@ -914,9 +1043,12 @@ local function buildUI()
     local fpsBtn = addBtn(addRow(452, "Super Boost FPS"), "OFF")
     uiRefs.FpsBtn = fpsBtn
 
+    local teleportBtn = addBtn(addRow(480, "Keep On Teleport"), "ON")
+    uiRefs.TeleportBtn = teleportBtn
+
     local hint = Instance.new("TextLabel")
     hint.Size = UDim2.new(1, -6, 0, 16)
-    hint.Position = UDim2.new(0, 3, 0, 480)
+    hint.Position = UDim2.new(0, 3, 0, 508)
     hint.BackgroundTransparency = 1
     hint.Text = "RightShift: Show/Hide UI"
     hint.TextColor3 = Color3.fromRGB(122, 130, 148)
@@ -1032,6 +1164,11 @@ local function buildUI()
 
     trackConn(fpsBtn.MouseButton1Click:Connect(function()
         setSuperBoostFPS(not Config.SuperBoostFPS)
+        refreshUI()
+    end))
+
+    trackConn(teleportBtn.MouseButton1Click:Connect(function()
+        Config.AutoQueueOnTeleport = not Config.AutoQueueOnTeleport
         refreshUI()
     end))
 
@@ -1461,6 +1598,7 @@ local function handleLobby()
 
     local startRemote = getEndpoint(Config.Remotes.StartGame)
     if startRemote then
+        queueScriptForTeleport("StartGame")
         local ok, err = invokeOrFire(startRemote, pod.Name)
         if ok then
             setStatus("Starting match...")
@@ -1506,39 +1644,70 @@ end
 local function trySkipWave()
     if not Config.AutoSkipWave then return end
     local now = os.clock()
-    if (now - lastSkipAttempt) < 1.5 then return end
+    if (now - lastSkipAttempt) < 0.6 then return end
     lastSkipAttempt = now
 
-    for _, remoteName in ipairs(Config.Remotes.SkipWaveCandidates) do
-        local r = getEndpoint(remoteName)
-        if r then
-            invokeOrFire(r)
+    local firedSkip = false
+    local epRoot = ReplicatedStorage:FindFirstChild(Config.Remotes.EndpointsRoot)
+    local c2s = epRoot and epRoot:FindFirstChild(Config.Remotes.ClientToServer)
+    if c2s then
+        local seenRemotes = {}
+        for _, remoteName in ipairs(Config.Remotes.SkipWaveCandidates) do
+            local r = c2s:FindFirstChild(remoteName)
+            if r and not seenRemotes[r] then
+                seenRemotes[r] = true
+                invokeOrFire(r)
+                firedSkip = true
+            end
+        end
+        for _, child in ipairs(c2s:GetChildren()) do
+            if not seenRemotes[child] and (child:IsA("RemoteEvent") or child:IsA("RemoteFunction")) then
+                local lname = string.lower(child.Name)
+                if string.find(lname, "skip", 1, true) and not string.find(lname, "auto", 1, true) then
+                    seenRemotes[child] = true
+                    invokeOrFire(child)
+                    firedSkip = true
+                end
+            end
         end
     end
 
     local skipBtn = findVisibleButton(function(btn, _, texts)
-        if buttonMatchesExact(texts, "skip", "skip wave", "bỏ qua", "bo qua", "bỏ qua đợt") then
-            return true
-        end
-        if buttonMatchesExact(texts, "yes", "có", "co") then
-            local anc = btn.Parent
-            while anc and anc:IsA("GuiObject") do
-                for _, d in ipairs(anc:GetDescendants()) do
-                    if d:IsA("TextLabel") and d.Visible then
-                        local lt = normalizeText(d.Text)
-                        if string.find(lt, "skip", 1, true) or string.find(lt, "bỏ qua", 1, true) then
-                            return true
+        for _, t in ipairs(texts) do
+            if t == "skip" or t == "skip wave" or t == "bỏ qua" or t == "bo qua" or t == "bỏ qua đợt"
+                or string.find(t, "^skip%s") or string.find(t, "^bỏ qua%s") or string.find(t, "^bo qua%s")
+                or string.find(t, "skip wave", 1, true) or string.find(t, "bỏ qua đợt", 1, true)
+                or string.find(t, "chuyển đợt", 1, true) then
+                return true
+            end
+            if string.find(t, "^yes%f[^%a]") or string.find(t, "^có%f[^%a]") or string.find(t, "^co%f[^%a]")
+                or t == "yes" or t == "có" or t == "co" then
+                local anc = btn.Parent
+                while anc and anc:IsA("GuiObject") do
+                    for _, d in ipairs(anc:GetDescendants()) do
+                        if d:IsA("TextLabel") and d.Visible then
+                            local lt = normalizeText(d.Text)
+                            if string.find(lt, "skip", 1, true)
+                                or string.find(lt, "bỏ qua", 1, true)
+                                or string.find(lt, "chuyển đợt", 1, true)
+                                or string.find(lt, "wave", 1, true)
+                                or string.find(lt, "đợt", 1, true) then
+                                return true
+                            end
                         end
                     end
+                    anc = anc.Parent
                 end
-                anc = anc.Parent
             end
         end
         return false
     end)
+
     if skipBtn then
         clickGuiButton(skipBtn)
+        firedSkip = true
     end
+    return firedSkip
 end
 
 -- Auto Play: Place around AnchorPosition + Auto Upgrade
@@ -1638,6 +1807,13 @@ local function isUnitMaxedInStats(model)
     return false
 end
 
+local function parseYenText(str)
+    if type(str) ~= "string" then return nil end
+    local cleaned = string.gsub(str, "[,%s]", "")
+    local num = string.match(cleaned, "(%d+)")
+    return num and tonumber(num) or nil
+end
+
 local function getPlayerYen()
     local stats = LocalPlayer:FindFirstChild("_stats") or LocalPlayer:FindFirstChild("leaderstats")
     if stats then
@@ -1654,15 +1830,60 @@ local function getPlayerYen()
             return val
         end
     end
+
+    -- Fallback: read Yen ("¥") directly from HUD TextLabel
+    if cachedYenLabel and cachedYenLabel.Parent and isGuiVisible(cachedYenLabel) then
+        local parsed = parseYenText(cachedYenLabel.Text)
+        if parsed then return parsed end
+    end
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        local spawnGui = pg:FindFirstChild("spawn_units") or pg
+        for _, d in ipairs(spawnGui:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
+                local txt = d.Text or ""
+                if string.find(txt, "¥", 1, true) and not string.find(txt, "/", 1, true) then
+                    local lname = string.lower(d.Name)
+                    if string.find(lname, "money", 1, true) or string.find(lname, "yen", 1, true) or string.find(lname, "cash", 1, true) or string.find(lname, "resource", 1, true) or string.match(txt, "^%s*[¥%d,%s]+%s*[¥]?%s*$") then
+                        local val = parseYenText(txt)
+                        if val then
+                            cachedYenLabel = d
+                            return val
+                        end
+                    end
+                end
+            end
+        end
+    end
     return nil
 end
 
 local function getUnitUpgradeCost(model)
     local stats = model:FindFirstChild("_stats")
-    if not stats then return nil end
-    local costVal = stats:FindFirstChild("upgrade_cost") or stats:FindFirstChild("UpgradeCost") or stats:FindFirstChild("Cost")
-    if costVal and (costVal:IsA("IntValue") or costVal:IsA("NumberValue")) then
-        return costVal.Value
+    local targets = { "upgrade_cost", "UpgradeCost", "next_cost", "NextCost", "cost", "Cost", "price", "Price" }
+    if stats then
+        for _, name in ipairs(targets) do
+            local costVal = stats:FindFirstChild(name)
+            if costVal then
+                if costVal:IsA("IntValue") or costVal:IsA("NumberValue") then
+                    return costVal.Value
+                elseif costVal:IsA("StringValue") then
+                    local parsed = parseYenText(costVal.Value)
+                    if parsed then return parsed end
+                end
+            end
+        end
+    end
+    for _, name in ipairs(targets) do
+        local direct = model:FindFirstChild(name)
+        if direct and (direct:IsA("IntValue") or direct:IsA("NumberValue")) then
+            return direct.Value
+        end
+        local attr = model:GetAttribute(name)
+        if type(attr) == "number" then
+            return attr
+        end
     end
     return nil
 end
@@ -1733,19 +1954,21 @@ local function collectUnitCandidates()
 
     if cachedWorkingUnitId then
         push(cachedWorkingUnitId)
+        return list
     end
     if Config.UnitUUID and Config.UnitUUID ~= "" then
         push(Config.UnitUUID)
     end
 
     local targetLower = normalizeText(Config.TargetUnit)
+    local prioritized = {}
+    local secondary = {}
 
-    -- 1. Check PlayerGui hotbar slots & UUID values/attributes
+    -- 1. Fast hotbar lookup in PlayerGui.spawn_units (avoids scanning entire PlayerGui)
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if pg then
-        local prioritized = {}
-        local secondary = {}
-        for _, inst in ipairs(pg:GetDescendants()) do
+    local hotbarRoot = pg and (pg:FindFirstChild("spawn_units") or pg)
+    if hotbarRoot then
+        for _, inst in ipairs(hotbarRoot:GetDescendants()) do
             if inst ~= screenGui then
                 if inst:IsA("StringValue") and isUuidLike(inst.Value) then
                     local parentText = inst.Parent and table.concat(getButtonTexts(inst.Parent), " ") or ""
@@ -1757,47 +1980,39 @@ local function collectUnitCandidates()
                 end
                 for _, v in pairs(inst:GetAttributes()) do
                     if isUuidLike(v) then
+                        local parentText = table.concat(getButtonTexts(inst), " ")
+                        if targetLower ~= "" and string.find(parentText, targetLower, 1, true) then
+                            table.insert(prioritized, v)
+                        else
+                            table.insert(secondary, v)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Check LocalPlayer._stats / Equipped / Units folders only
+    for _, folderName in ipairs({ "_stats", "Equipped", "Units", "Hotbar", "Data" }) do
+        local folder = LocalPlayer:FindFirstChild(folderName)
+        if folder then
+            for _, inst in ipairs(folder:GetDescendants()) do
+                if inst:IsA("StringValue") and isUuidLike(inst.Value) then
+                    table.insert(secondary, inst.Value)
+                end
+                for _, v in pairs(inst:GetAttributes()) do
+                    if isUuidLike(v) then
                         table.insert(secondary, v)
                     end
                 end
             end
         end
-        for _, id in ipairs(prioritized) do push(id) end
-        for _, id in ipairs(secondary) do push(id) end
     end
 
-    -- 2. Check LocalPlayer descendants (_stats / Equipped / Units)
-    for _, inst in ipairs(LocalPlayer:GetDescendants()) do
-        if inst:IsA("StringValue") and isUuidLike(inst.Value) then
-            push(inst.Value)
-        end
-        for _, v in pairs(inst:GetAttributes()) do
-            if isUuidLike(v) then
-                push(v)
-            end
-        end
-    end
+    for _, id in ipairs(prioritized) do push(id) end
+    for _, id in ipairs(secondary) do push(id) end
 
-    -- 3. Optional one-time GC table scan for equipped unit UUIDs
-    if #list == 0 and getgc then
-        pcall(function()
-            for _, obj in ipairs(getgc(true)) do
-                if type(obj) == "table" then
-                    local uuid = rawget(obj, "uuid") or rawget(obj, "UUID")
-                    local uid = rawget(obj, "unit_id") or rawget(obj, "id") or rawget(obj, "Name")
-                    if isUuidLike(uuid) then
-                        if type(uid) == "string" and targetLower ~= "" and string.find(string.lower(uid), targetLower, 1, true) then
-                            push(uuid)
-                        elseif rawget(obj, "equipped") or rawget(obj, "Equipped") or rawget(obj, "slot") then
-                            push(uuid)
-                        end
-                    end
-                end
-            end
-        end)
-    end
-
-    -- 4. Name/slot fallbacks
+    -- 3. Name/slot fallbacks
     if Config.TargetUnit ~= "" then
         push(string.lower(Config.TargetUnit))
         push(Config.TargetUnit)
@@ -1829,7 +2044,8 @@ local function tryPlaceAroundAnchor(ownedCount)
 
     local unitIds = collectUnitCandidates()
     local totalSpots = #cachedMatchSpots
-    local maxSpotsPerTick = cachedWorkingUnitId and math.min(totalSpots, 5) or 1
+    local maxSpotsPerTick = cachedWorkingUnitId and math.min(totalSpots, 6) or math.min(totalSpots, 3)
+    local isRemoteFn = spawnRemote:IsA("RemoteFunction")
 
     for _ = 1, maxSpotsPerTick do
         if not isActive() then return false end
@@ -1839,7 +2055,9 @@ local function tryPlaceAroundAnchor(ownedCount)
         for _, uid in ipairs(unitIds) do
             local ok, res = invokeOrFire(spawnRemote, uid, cf)
             if ok and res ~= false then
-                task.wait(0.25)
+                if not isRemoteFn then
+                    task.wait(0.05)
+                end
                 local afterCount = #getOwnedUnitModels()
                 if afterCount > ownedCount then
                     cachedWorkingUnitId = uid
@@ -1872,12 +2090,22 @@ local function tryUpgradeOwnedUnits(owned)
         return false
     end
 
+    local now = os.clock()
+    local yen = getPlayerYen()
+    if yen and yen < 200 then
+        return false
+    end
+
     -- Upgrade lowest-level non-maxed units first
     local candidates = {}
     for _, model in ipairs(owned) do
         local lvl = getUnitUpgradeLevel(model)
         local atConfigCap = (Config.MaxUpgrade > 0) and (lvl >= Config.MaxUpgrade)
-        if not atConfigCap and not maxedUnits[model] and not isUnitMaxedInStats(model) then
+        local retryAt = unitRetryAfter[model] or 0
+        local failedYen = failedUpgradeYen[model]
+        local stillShortOnYen = (yen and failedYen and yen <= failedYen)
+        if not atConfigCap and not maxedUnits[model] and not isUnitMaxedInStats(model)
+            and now >= retryAt and not stillShortOnYen then
             table.insert(candidates, { model = model, level = lvl })
         end
     end
@@ -1890,16 +2118,24 @@ local function tryUpgradeOwnedUnits(owned)
         return a.level < b.level
     end)
 
-    local yen = getPlayerYen()
+    local isRemoteFn = upgradeRemote:IsA("RemoteFunction")
     for _, entry in ipairs(candidates) do
         local model = entry.model
         local cost = getUnitUpgradeCost(model)
-        if not yen or not cost or yen >= cost then
+
+        -- Strict Yen check before upgrading
+        if cost and yen and yen < cost then
+            -- Wait until player has enough Yen for this unit
+        else
             local ok, res = invokeOrFire(upgradeRemote, model)
             if ok then
-                task.wait(0.2)
+                if not isRemoteFn then
+                    task.wait(0.08)
+                end
                 local newLvl = getUnitUpgradeLevel(model)
                 if newLvl > entry.level then
+                    failedUpgradeYen[model] = nil
+                    unitRetryAfter[model] = nil
                     setStatus(string.format("Upgraded unit -> Lv.%d", newLvl))
                     log("Auto Upgrade: %s -> upgrade %d", model.Name, newLvl)
                     return true
@@ -1907,6 +2143,12 @@ local function tryUpgradeOwnedUnits(owned)
                     maxedUnits[model] = true
                 elseif isUnitMaxedInStats(model) then
                     maxedUnits[model] = true
+                else
+                    -- Insufficient Yen or cooldown: avoid spamming until Yen increases
+                    if yen then
+                        failedUpgradeYen[model] = yen
+                    end
+                    unitRetryAfter[model] = now + 1.2
                 end
             end
         end
@@ -1933,6 +2175,16 @@ local function runAutoPlayTick()
 end
 
 local function handleMatch()
+    setStatus("In match: waiting endpoints...")
+    local epDeadline = os.clock() + 10
+    while isActive() and not isInLobby() and os.clock() < epDeadline do
+        if ReplicatedStorage:FindFirstChild(Config.Remotes.EndpointsRoot) then
+            break
+        end
+        task.wait(0.25)
+    end
+    if not isActive() or isInLobby() then return end
+
     setStatus("In match: monitoring...")
     log("In match — monitoring vote/auto-play/skip/results state.")
     local voted = false
@@ -1940,11 +2192,16 @@ local function handleMatch()
     cachedMatchSpots = buildMatchPlacementSpots()
     spotCursor = 1
     table.clear(maxedUnits)
+    table.clear(failedUpgradeYen)
+    table.clear(unitRetryAfter)
 
     if Config.SuperBoostFPS then
         sweepWorkspaceForFPS()
         lastFpsSweep = os.clock()
     end
+
+    lastAutoPlayAttempt = 0
+    runAutoPlayTick()
 
     while isActive() and not isInLobby() do
         if Config.SuperBoostFPS then
@@ -1988,26 +2245,58 @@ local function handleMatch()
             if not isActive() then break end
 
             if Config.OnMatchEnd == "Replay" then
+                queueScriptForTeleport("Replay")
                 local replayRemote = getEndpoint(Config.Remotes.Replay)
+                local triggered = false
                 if replayRemote then
-                    invokeOrFire(replayRemote)
-                    voted = false
-                    cachedMatchSpots = nil
-                    spotCursor = 1
-                    table.clear(maxedUnits)
-                    task.wait(5.0)
-                    if isActive() and not isInLobby() then
-                        cachedMatchSpots = buildMatchPlacementSpots()
-                    end
+                    local ok = invokeOrFire(replayRemote)
+                    if ok then triggered = true end
                 else
-                    log("Replay remote missing; check Config.Remotes.Replay")
+                    log("Replay remote missing; trying UI Replay button")
+                end
+                if not triggered then
+                    local replayBtn = findVisibleButton(function(_, _, texts)
+                        return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai")
+                    end)
+                    if replayBtn then
+                        clickGuiButton(replayBtn)
+                    end
+                end
+
+                voted = false
+                cachedMatchSpots = nil
+                spotCursor = 1
+                lastAutoPlayAttempt = 0
+                table.clear(maxedUnits)
+                table.clear(failedUpgradeYen)
+                table.clear(unitRetryAfter)
+
+                local clearDeadline = os.clock() + 12.0
+                while isActive() and not isInLobby() and os.clock() < clearDeadline do
+                    if not isResultsVisible() then
+                        break
+                    end
+                    task.wait(0.5)
+                end
+
+                if isActive() and not isInLobby() then
+                    cachedMatchSpots = buildMatchPlacementSpots()
+                    setStatus("Replaying match...")
                 end
             elseif Config.OnMatchEnd == "Lobby" then
+                queueScriptForTeleport("ReturnLobby")
                 local lobbyRemote = getEndpoint(Config.Remotes.ReturnLobby)
                 if lobbyRemote then
                     invokeOrFire(lobbyRemote)
-                    task.wait(5.0)
+                else
+                    local lobbyBtn = findVisibleButton(function(_, _, texts)
+                        return buttonMatchesExact(texts, "lobby", "return", "về sảnh", "ve sanh", "return to lobby")
+                    end)
+                    if lobbyBtn then
+                        clickGuiButton(lobbyBtn)
+                    end
                 end
+                task.wait(5.0)
             elseif Config.OnMatchEnd == "Stop" then
                 Config.Enabled = false
                 setStatus("Paused (match ended)")
@@ -2021,7 +2310,10 @@ local function handleMatch()
 end
 
 buildUI()
-log("Loaded (Mode=%s, Level=%s, Unit=%s, BoostFPS=%s)", Config.LobbyGroup, Config.LevelId, Config.TargetUnit, tostring(Config.SuperBoostFPS))
+if Config.SuperBoostFPS then
+    setSuperBoostFPS(true)
+end
+log("Loaded (Mode=%s, Level=%s, Unit=%s, BoostFPS=%s, KeepOnTP=%s)", Config.LobbyGroup, Config.LevelId, Config.TargetUnit, tostring(Config.SuperBoostFPS), tostring(Config.AutoQueueOnTeleport))
 
 while running do
     if Config.Enabled then
