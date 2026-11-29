@@ -240,27 +240,253 @@ local function clickGuiButton(btn)
     return fired
 end
 
--- Super Boost FPS (default OFF)
-local function optimizeObjectForFPS(inst)
+-- Super Boost FPS (default OFF): deletes map, spawned mobs, VFX, lighting, cosmetics, and 3D UI
+local fpsFloorPart = nil
+
+local DELETE_CONTAINER_NAMES = {
+    _map = true, map = true, maps = true, environment = true,
+    scenery = true, decor = true, props = true, buildings = true,
+    trees = true, visuals = true, clientmap = true, lobbymap = true,
+    _fx = true, fx = true, vfx = true, effects = true, debris = true, _vfx = true,
+    _enemies = true, enemies = true, _mobs = true, mobs = true,
+    _creeps = true, creeps = true,
+}
+
+local ENEMY_CONTAINER_NAMES = {
+    _enemies = true, enemies = true, _mobs = true, mobs = true,
+    _creeps = true, creeps = true,
+}
+
+local function isInLobby()
+    return Workspace:FindFirstChild("_LOBBIES") ~= nil
+end
+
+local function removeSafetyFloor()
+    if fpsFloorPart then
+        pcall(function() fpsFloorPart:Destroy() end)
+        fpsFloorPart = nil
+    end
+end
+
+local function ensureSafetyFloor()
     if not Config.SuperBoostFPS then return end
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    if not fpsFloorPart or not fpsFloorPart.Parent then
+        local part = Instance.new("Part")
+        part.Name = "_AA_FPS_Floor"
+        part.Size = Vector3.new(90, 2, 90)
+        part.Anchored = true
+        part.CanCollide = true
+        part.Transparency = 1
+        part.CastShadow = false
+        part.CFrame = CFrame.new(root.Position.X, root.Position.Y - 4, root.Position.Z)
+        part.Parent = Workspace
+        fpsFloorPart = part
+    else
+        local dy = math.abs(root.Position.Y - fpsFloorPart.Position.Y)
+        local dx = math.abs(root.Position.X - fpsFloorPart.Position.X)
+        local dz = math.abs(root.Position.Z - fpsFloorPart.Position.Z)
+        if dx > 35 or dz > 35 or dy > 20 then
+            fpsFloorPart.CFrame = CFrame.new(root.Position.X, root.Position.Y - 4, root.Position.Z)
+        end
+    end
+end
+
+local function isProtectedObject(inst)
+    if not inst then return true end
+    if inst == fpsFloorPart or inst == Workspace or inst == Lighting then return true end
+    if inst:IsA("Terrain") or inst:IsA("Camera") then return true end
+
+    local lobbies = Workspace:FindFirstChild("_LOBBIES")
+    if lobbies and (inst == lobbies or inst:IsDescendantOf(lobbies)) then
+        return true
+    end
+
+    local dataFolder = Workspace:FindFirstChild("_DATA")
+    if dataFolder and (inst == dataFolder or inst:IsDescendantOf(dataFolder)) then
+        return true
+    end
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local ch = plr.Character
+        if ch and (inst == ch or inst:IsDescendantOf(ch)) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function isEnemyFolderDescendant(inst)
+    local cur = inst.Parent
+    while cur and cur ~= Workspace do
+        if ENEMY_CONTAINER_NAMES[string.lower(cur.Name)] then
+            return true
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function optimizeObjectForFPS(inst)
+    if not Config.SuperBoostFPS or not inst or not inst.Parent then return end
+    if inst == fpsFloorPart or inst:IsA("Terrain") or inst:IsA("Camera") then return end
+
+    -- Always strip Lighting visual effects/sky/atmosphere
+    if inst:IsDescendantOf(Lighting) then
+        if inst:IsA("PostEffect")
+            or inst:IsA("Sky")
+            or inst:IsA("Atmosphere")
+            or inst:IsA("Clouds")
+            or inst:IsA("Light") then
+            pcall(function() inst:Destroy() end)
+        end
+        return
+    end
+
+    local lobbies = Workspace:FindFirstChild("_LOBBIES")
+    local dataFolder = Workspace:FindFirstChild("_DATA")
+    if dataFolder and (inst == dataFolder or inst:IsDescendantOf(dataFolder)) then
+        return
+    end
+
+    -- Destroy visual effects, decals, lights, 3D GUIs, sounds, and cosmetics everywhere in Workspace
     if inst:IsA("ParticleEmitter")
         or inst:IsA("Trail")
         or inst:IsA("Smoke")
         or inst:IsA("Fire")
         or inst:IsA("Sparkles")
         or inst:IsA("Beam")
-        or inst:IsA("Explosion") then
-        pcall(function() inst.Enabled = false end)
-    elseif inst:IsA("Decal") or inst:IsA("Texture") then
-        pcall(function() inst.Transparency = 1 end)
-    elseif inst:IsA("BasePart") then
+        or inst:IsA("Explosion")
+        or inst:IsA("Highlight")
+        or inst:IsA("PointLight")
+        or inst:IsA("SpotLight")
+        or inst:IsA("SurfaceLight")
+        or inst:IsA("SelectionBox")
+        or inst:IsA("SelectionSphere")
+        or inst:IsA("Decal")
+        or inst:IsA("Texture")
+        or inst:IsA("SurfaceAppearance")
+        or inst:IsA("BillboardGui")
+        or inst:IsA("SurfaceGui")
+        or inst:IsA("Sound") then
+        pcall(function() inst:Destroy() end)
+        return
+    end
+
+    if inst:IsA("Accessory")
+        or inst:IsA("Shirt")
+        or inst:IsA("Pants")
+        or inst:IsA("ShirtGraphic")
+        or inst:IsA("CharacterMesh") then
+        pcall(function() inst:Destroy() end)
+        return
+    end
+
+    -- Never delete _LOBBIES pods/doors/owners or player characters
+    if lobbies and (inst == lobbies or inst:IsDescendantOf(lobbies)) then
+        if inst:IsA("BasePart") then
+            pcall(function()
+                inst.CastShadow = false
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.Reflectance = 0
+            end)
+        end
+        return
+    end
+
+    if isProtectedObject(inst) then
+        if inst:IsA("BasePart") then
+            pcall(function()
+                inst.CastShadow = false
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.Reflectance = 0
+            end)
+        end
+        return
+    end
+
+    -- Delete named map, VFX, and spawned monster folders/models
+    local lname = string.lower(inst.Name)
+    if inst.Parent == Workspace and DELETE_CONTAINER_NAMES[lname] then
+        if ENEMY_CONTAINER_NAMES[lname] then
+            for _, child in ipairs(inst:GetChildren()) do
+                pcall(function() child:Destroy() end)
+            end
+        else
+            pcall(function() inst:Destroy() end)
+        end
+        return
+    end
+
+    -- Delete any spawned mob inside enemy containers immediately
+    if isEnemyFolderDescendant(inst) then
+        pcall(function() inst:Destroy() end)
+        return
+    end
+
+    -- In match: delete spawned non-player NPCs/mobs and decorative map objects
+    if not isInLobby() then
+        if inst:IsA("Model") then
+            if lname == "_units" or lname == "units" then
+                return
+            end
+            local owner = inst:FindFirstChild("Owner")
+            local hasNpc = inst:FindFirstChildOfClass("Humanoid") or inst:FindFirstChildOfClass("AnimationController")
+            local isPlayerOwned = owner and owner.Value == LocalPlayer
+            if not isPlayerOwned and (hasNpc or inst.Parent == Workspace) then
+                pcall(function() inst:Destroy() end)
+                return
+            end
+        elseif inst.Parent == Workspace and (inst:IsA("BasePart") or inst:IsA("Folder")) then
+            if lname ~= "_units" and lname ~= "units" then
+                pcall(function() inst:Destroy() end)
+                return
+            end
+        end
+    end
+
+    -- Fallback: flatten any remaining geometry
+    if inst:IsA("BasePart") then
         pcall(function()
             inst.CastShadow = false
             inst.Material = Enum.Material.SmoothPlastic
             inst.Reflectance = 0
         end)
-    elseif inst:IsA("PostEffect") then
-        pcall(function() inst.Enabled = false end)
+    end
+end
+
+local function sweepWorkspaceForFPS()
+    if not Config.SuperBoostFPS then return end
+    ensureSafetyFloor()
+
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if terrain then
+        pcall(function() terrain:Clear() end)
+        pcall(function()
+            terrain.WaterWaveSize = 0
+            terrain.WaterWaveSpeed = 0
+            terrain.WaterReflectance = 0
+            terrain.WaterTransparency = 1
+        end)
+        if sethiddenproperty then
+            pcall(sethiddenproperty, terrain, "Decoration", false)
+        end
+    end
+
+    for _, inst in ipairs(Lighting:GetDescendants()) do
+        optimizeObjectForFPS(inst)
+    end
+    for _, inst in ipairs(Workspace:GetChildren()) do
+        optimizeObjectForFPS(inst)
+    end
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        if inst and inst.Parent then
+            optimizeObjectForFPS(inst)
+        end
     end
 end
 
@@ -282,25 +508,12 @@ local function setSuperBoostFPS(enabled)
         pcall(function()
             Lighting.GlobalShadows = false
             Lighting.FogEnd = 9e9
-            Lighting.Brightness = 1
+            Lighting.Brightness = 0
+            Lighting.EnvironmentDiffuseScale = 0
+            Lighting.EnvironmentSpecularScale = 0
         end)
 
-        local terrain = Workspace:FindFirstChildOfClass("Terrain")
-        if terrain then
-            pcall(function()
-                terrain.WaterWaveSize = 0
-                terrain.WaterWaveSpeed = 0
-                terrain.WaterReflectance = 0
-                terrain.WaterTransparency = 1
-            end)
-        end
-
-        for _, inst in ipairs(Lighting:GetDescendants()) do
-            optimizeObjectForFPS(inst)
-        end
-        for _, inst in ipairs(Workspace:GetDescendants()) do
-            optimizeObjectForFPS(inst)
-        end
+        sweepWorkspaceForFPS()
 
         if #fpsConnections == 0 then
             table.insert(fpsConnections, Workspace.DescendantAdded:Connect(function(inst)
@@ -316,12 +529,13 @@ local function setSuperBoostFPS(enabled)
         end
 
         fpsBoostApplied = true
-        log("Super Boost FPS: ON")
+        log("Super Boost FPS: ON (deleted map, mobs, VFX, cosmetics)")
     else
         for _, conn in ipairs(fpsConnections) do
             pcall(function() conn:Disconnect() end)
         end
         table.clear(fpsConnections)
+        removeSafetyFloor()
 
         if fpsBoostApplied and savedLighting then
             pcall(function()
@@ -334,7 +548,7 @@ local function setSuperBoostFPS(enabled)
             end)
         end
         fpsBoostApplied = false
-        log("Super Boost FPS: OFF")
+        log("Super Boost FPS: OFF (deleted objects restore on next map load)")
     end
 end
 
@@ -395,6 +609,7 @@ local function stopScript()
         pcall(function() conn:Disconnect() end)
     end
     table.clear(fpsConnections)
+    removeSafetyFloor()
 
     if screenGui then
         pcall(function() screenGui:Destroy() end)
@@ -1060,10 +1275,6 @@ local function invokeOrFire(remote, ...)
     end)
 end
 
-local function isInLobby()
-    return Workspace:FindFirstChild("_LOBBIES") ~= nil
-end
-
 local function findAvailablePod(groupName)
     local lobbies = Workspace:FindFirstChild("_LOBBIES")
     if not lobbies then return nil end
@@ -1260,8 +1471,21 @@ local function handleMatch()
     setStatus("In match: monitoring...")
     log("In match — monitoring vote/skip/results state.")
     local voted = false
+    local lastFpsSweep = 0
+
+    if Config.SuperBoostFPS then
+        sweepWorkspaceForFPS()
+        lastFpsSweep = os.clock()
+    end
 
     while isActive() and not isInLobby() do
+        if Config.SuperBoostFPS then
+            ensureSafetyFloor()
+            if (os.clock() - lastFpsSweep) >= 2.0 then
+                sweepWorkspaceForFPS()
+                lastFpsSweep = os.clock()
+            end
+        end
         if Config.AutoVoteStart and not voted then
             local voteRemote = getEndpoint(Config.Remotes.VoteStart)
             if voteRemote then
