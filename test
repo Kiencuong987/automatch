@@ -1785,27 +1785,11 @@ local function trySkipWave()
     lastSkipAttempt = now
 
     local firedSkip = false
-    local epRoot = ReplicatedStorage:FindFirstChild(Config.Remotes.EndpointsRoot)
-    local c2s = epRoot and epRoot:FindFirstChild(Config.Remotes.ClientToServer)
-    if c2s then
-        local seenRemotes = {}
-        for _, remoteName in ipairs(Config.Remotes.SkipWaveCandidates) do
-            local r = c2s:FindFirstChild(remoteName)
-            if r and not seenRemotes[r] then
-                seenRemotes[r] = true
-                invokeOrFire(r)
-                firedSkip = true
-            end
-        end
-        for _, child in ipairs(c2s:GetChildren()) do
-            if not seenRemotes[child] and (child:IsA("RemoteEvent") or child:IsA("RemoteFunction")) then
-                local lname = string.lower(child.Name)
-                if string.find(lname, "skip", 1, true) and not string.find(lname, "auto", 1, true) then
-                    seenRemotes[child] = true
-                    invokeOrFire(child)
-                    firedSkip = true
-                end
-            end
+    for _, remoteName in ipairs(Config.Remotes.SkipWaveCandidates) do
+        local r = getEndpoint(remoteName)
+        if r then
+            invokeOrFire(r)
+            firedSkip = true
         end
     end
 
@@ -1959,37 +1943,36 @@ local function getPlayerYen()
         end
     end
 
-    -- Fallback: read Yen directly from HUD TextLabel (even when "¥" is a separate label/icon)
+    -- Fallback: read Yen directly from HUD TextLabel
     if cachedYenLabel and cachedYenLabel.Parent and isGuiVisible(cachedYenLabel) then
         local parsed = parseStrictYenLabel(cachedYenLabel.Text)
-        if parsed then return parsed end
+        if parsed and parsed >= 300 then
+            return parsed
+        end
     end
 
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if pg then
+        local bestVal = nil
+        local bestLabel = nil
         local spawnGui = pg:FindFirstChild("spawn_units") or pg
         for _, d in ipairs(spawnGui:GetDescendants()) do
-            if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
             if d:IsA("TextLabel") and isGuiVisible(d) and not d:FindFirstAncestorWhichIsA("GuiButton") then
                 local lname = string.lower(d.Name)
-                local pname = d.Parent and string.lower(d.Parent.Name) or ""
-                local isMoneyNamed = string.find(lname, "money", 1, true)
-                    or string.find(lname, "yen", 1, true)
-                    or string.find(lname, "cash", 1, true)
-                    or string.find(lname, "resource", 1, true)
-                    or string.find(pname, "money", 1, true)
-                    or string.find(pname, "yen", 1, true)
-                    or string.find(pname, "resource", 1, true)
-
                 local txt = d.Text or ""
-                if isMoneyNamed or string.find(txt, "¥", 1, true) then
+                if string.find(txt, "¥", 1, true)
+                    or lname == "money" or lname == "yen" or lname == "cash" or lname == "resource" then
                     local val = parseStrictYenLabel(txt)
-                    if val then
-                        cachedYenLabel = d
-                        return val
+                    if val and (bestVal == nil or val > bestVal) then
+                        bestVal = val
+                        bestLabel = d
                     end
                 end
             end
+        end
+        if bestVal ~= nil then
+            cachedYenLabel = bestLabel
+            return bestVal
         end
     end
     return nil
@@ -1999,7 +1982,6 @@ local function hasNotEnoughMoneyToast()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pg then return false end
     for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
         if d:IsA("TextLabel") and isGuiVisible(d) and d.TextTransparency < 0.9 then
             local t = normalizeText(d.Text)
             if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
@@ -2091,7 +2073,9 @@ local function isUuidLike(str)
         or string.match(str, "^{?%x%x%x%x%x%x%x%x%-") ~= nil
 end
 
-local function collectUnitCandidates()
+local cachedGcFallbackIds = nil
+
+local function collectUnitCandidates(allowFullFallback)
     local list = {}
     local seen = {}
     local function push(val)
@@ -2113,9 +2097,9 @@ local function collectUnitCandidates()
     local prioritized = {}
     local secondary = {}
 
-    -- 1. Fast hotbar lookup in PlayerGui.spawn_units (avoids scanning entire PlayerGui)
+    -- 1. Fast hotbar lookup in PlayerGui.spawn_units (or full PlayerGui on fallback)
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    local hotbarRoot = pg and (pg:FindFirstChild("spawn_units") or pg)
+    local hotbarRoot = pg and ((not allowFullFallback and pg:FindFirstChild("spawn_units")) or pg)
     if hotbarRoot then
         for _, inst in ipairs(hotbarRoot:GetDescendants()) do
             if inst ~= screenGui then
@@ -2141,27 +2125,59 @@ local function collectUnitCandidates()
         end
     end
 
-    -- 2. Check LocalPlayer._stats / Equipped / Units folders only
-    for _, folderName in ipairs({ "_stats", "Equipped", "Units", "Hotbar", "Data" }) do
-        local folder = LocalPlayer:FindFirstChild(folderName)
-        if folder then
-            for _, inst in ipairs(folder:GetDescendants()) do
-                if inst:IsA("StringValue") and isUuidLike(inst.Value) then
-                    table.insert(secondary, inst.Value)
-                end
-                for _, v in pairs(inst:GetAttributes()) do
-                    if isUuidLike(v) then
-                        table.insert(secondary, v)
-                    end
+    -- 2. Check LocalPlayer folders (or all descendants on fallback)
+    local lpRoots = allowFullFallback and { LocalPlayer } or {}
+    if not allowFullFallback then
+        for _, folderName in ipairs({ "_stats", "Equipped", "Units", "Hotbar", "Data" }) do
+            local folder = LocalPlayer:FindFirstChild(folderName)
+            if folder then
+                table.insert(lpRoots, folder)
+            end
+        end
+    end
+    for _, rootObj in ipairs(lpRoots) do
+        for _, inst in ipairs(rootObj:GetDescendants()) do
+            if inst:IsA("StringValue") and isUuidLike(inst.Value) then
+                table.insert(secondary, inst.Value)
+            end
+            for _, v in pairs(inst:GetAttributes()) do
+                if isUuidLike(v) then
+                    table.insert(secondary, v)
                 end
             end
         end
     end
 
+    -- 3. One-time GC fallback ONLY if fast path failed to place a unit
+    if allowFullFallback and cachedGcFallbackIds == nil and getgc then
+        cachedGcFallbackIds = { matched = {}, equipped = {} }
+        pcall(function()
+            for _, obj in ipairs(getgc(true)) do
+                if type(obj) == "table" then
+                    local uuid = rawget(obj, "uuid") or rawget(obj, "UUID")
+                    local uid = rawget(obj, "unit_id") or rawget(obj, "id") or rawget(obj, "Name")
+                    if isUuidLike(uuid) then
+                        if type(uid) == "string" and targetLower ~= "" and string.find(string.lower(uid), targetLower, 1, true) then
+                            table.insert(cachedGcFallbackIds.matched, uuid)
+                        elseif rawget(obj, "equipped") or rawget(obj, "Equipped") or rawget(obj, "slot") then
+                            table.insert(cachedGcFallbackIds.equipped, uuid)
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    if cachedGcFallbackIds then
+        for _, id in ipairs(cachedGcFallbackIds.matched) do push(id) end
+    end
     for _, id in ipairs(prioritized) do push(id) end
+    if cachedGcFallbackIds then
+        for _, id in ipairs(cachedGcFallbackIds.equipped) do push(id) end
+    end
     for _, id in ipairs(secondary) do push(id) end
 
-    -- 3. Name/slot fallbacks
+    -- 4. Name/slot fallbacks
     if Config.TargetUnit ~= "" then
         push(string.lower(Config.TargetUnit))
         push(Config.TargetUnit)
@@ -2173,12 +2189,12 @@ local function collectUnitCandidates()
 end
 
 local globalPlacePauseUntil = 0
+local lastPlaceDiagLog = 0
 
 local function hasPlacementCapToast()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pg then return false end
     for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
         if d:IsA("TextLabel") and isGuiVisible(d) and d.TextTransparency < 0.9 then
             local t = normalizeText(d.Text)
             if string.find(t, "cannot place more", 1, true)
@@ -2197,17 +2213,13 @@ local function tryPlaceAroundAnchor(ownedCount)
     end
 
     local now = os.clock()
-    if now < globalPlacePauseUntil then
     if ownedCount > 0 and now < globalPlacePauseUntil then
-        return false
-    end
-    if hasPlacementCapToast() then
-        globalPlacePauseUntil = now + 2.5
         return false
     end
 
     local spawnRemote = getFirstEndpoint(Config.Remotes.SpawnUnitCandidates)
     if not spawnRemote then
+        setStatus("Place error: spawn remote missing")
         return false
     end
 
@@ -2220,13 +2232,19 @@ local function tryPlaceAroundAnchor(ownedCount)
         cachedMatchSpots = buildMatchPlacementSpots()
     end
 
-    local unitIds = collectUnitCandidates()
+    local unitIds = collectUnitCandidates(false)
+    if #unitIds <= 4 and not cachedWorkingUnitId and cachedGcFallbackIds == nil then
+        -- Fast pass only yielded fallback name/slot strings; expand search once
+        unitIds = collectUnitCandidates(true)
+    end
+
     local totalSpots = #cachedMatchSpots
     local isRemoteFn = spawnRemote:IsA("RemoteFunction")
     local placedAny = false
     local currentOwned = ownedCount
     local attempts = 0
     local maxAttempts = totalSpots
+    local lastPlaceErr = nil
 
     while isActive() and currentOwned < Config.MaxPlaceUnits and attempts < maxAttempts do
         local curYen = getPlayerYen()
@@ -2243,7 +2261,11 @@ local function tryPlaceAroundAnchor(ownedCount)
 
         for _, uid in ipairs(unitIds) do
             local ok, res = invokeOrFire(spawnRemote, uid, cf)
-            if ok and res ~= false then
+            if not ok then
+                lastPlaceErr = tostring(res)
+            elseif res == false then
+                lastPlaceErr = "server returned false"
+            elseif ok and res ~= false then
                 if not isRemoteFn then
                     task.wait(0.05)
                 end
@@ -2256,9 +2278,14 @@ local function tryPlaceAroundAnchor(ownedCount)
                     setStatus(string.format("Placed unit (%d/%d)", afterCount, Config.MaxPlaceUnits))
                     log("Auto Place: placed %s at (%.1f, %.1f, %.1f) [%d/%d]", tostring(uid), cf.X, cf.Y, cf.Z, afterCount, Config.MaxPlaceUnits)
                     break
+                else
+                    lastPlaceErr = tostring(res)
                 end
-            elseif type(res) == "string" then
+            end
+
+            if type(res) == "string" then
                 local low = string.lower(res)
+                lastPlaceErr = res
                 if string.find(low, "cannot place more", 1, true)
                     or string.find(low, "more than", 1, true)
                     or string.find(low, "limit", 1, true) then
@@ -2275,8 +2302,6 @@ local function tryPlaceAroundAnchor(ownedCount)
             end
         end
 
-        if stopLoop or hasPlacementCapToast() then
-            if hasPlacementCapToast() then
         if stopLoop or (currentOwned > 0 and hasPlacementCapToast()) then
             if currentOwned > 0 and hasPlacementCapToast() then
                 globalPlacePauseUntil = os.clock() + 2.5
@@ -2285,9 +2310,21 @@ local function tryPlaceAroundAnchor(ownedCount)
         end
         if placedHere then
             task.wait(0.05)
-        elseif not cachedWorkingUnitId and attempts >= 3 then
-            break
+        elseif not cachedWorkingUnitId and attempts >= 6 then
+            if cachedGcFallbackIds == nil then
+                unitIds = collectUnitCandidates(true)
+            end
+            if attempts >= 6 then
+                break
+            end
         end
+    end
+
+    if not placedAny and currentOwned == 0 and (os.clock() - lastPlaceDiagLog) >= 3.0 then
+        lastPlaceDiagLog = os.clock()
+        local msg = string.format("Place failed (yen=%s, ids=%d, err=%s)", tostring(yen), #unitIds, tostring(lastPlaceErr))
+        setStatus(msg)
+        log(msg)
     end
 
     return placedAny
