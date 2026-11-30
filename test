@@ -434,14 +434,10 @@ local function getOwnedUnitModels()
     return owned
 end
 
--- Super Boost FPS (default OFF: deletes map, VFX/SFX, and spawned enemies; keeps only units, players, _DATA, _LOBBIES)
-local DELETE_CONTAINERS = {
-    _map = true, map = true, maps = true, world = true, environment = true, scenery = true,
-    decor = true, props = true, buildings = true, trees = true, visuals = true,
-    clientmap = true, lobbymap = true, _fx = true, fx = true, vfx = true,
-    effects = true, debris = true, _vfx = true, projectiles = true, _projectiles = true,
-    _enemies = true, enemies = true, _mobs = true, mobs = true, _creeps = true, creeps = true,
-    enemy = true, npcs = true,
+-- Super Boost FPS (default ON: hides map & disables VFX/SFX, deletes spawned enemies & FX; keeps units, players, _DATA, _LOBBIES, and map refs intact)
+local FX_CONTAINERS = {
+    _fx = true, fx = true, vfx = true, effects = true, debris = true,
+    _vfx = true, projectiles = true, _projectiles = true,
 }
 
 local ENEMY_CONTAINERS = {
@@ -582,15 +578,19 @@ local function isPureEffectObject(inst)
         or inst:IsA("SelectionBox") or inst:IsA("SelectionSphere")
 end
 
-local function isLogicContainer(inst)
-    if not inst:IsA("Folder") then return false end
-    for _, ch in ipairs(inst:GetChildren()) do
-        if ch:IsA("ValueBase") or ch:IsA("RemoteEvent") or ch:IsA("RemoteFunction")
-            or ch:IsA("BindableEvent") or ch:IsA("ModuleScript") or ch:IsA("LocalScript") then
-            return true
-        end
+local function disableEffectInst(inst)
+    inst.Enabled = false
+end
+
+local function muteSoundInst(inst)
+    inst.Volume = 0
+    inst:Stop()
+end
+
+local function destroyInst(inst)
+    if inst and inst.Parent then
+        inst:Destroy()
     end
-    return false
 end
 
 local function optimizeObjectForFPS(inst)
@@ -620,24 +620,19 @@ local function optimizeObjectForFPS(inst)
     if dataFolder and (inst == dataFolder or inst:IsDescendantOf(dataFolder)) then return end
 
     if inst:IsA("Sound") then
-        pcall(function()
-            inst.Volume = 0
-            inst:Stop()
-        end)
+        pcall(muteSoundInst, inst)
         return
     end
 
     -- Disable or strip attack/skill/ambient effects everywhere (even inside units)
     if isPureEffectObject(inst) then
-        pcall(function()
-            if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke")
-                or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Beam")
-                or inst:IsA("Highlight") or inst:IsA("Light") then
-                inst.Enabled = false
-            else
-                inst:Destroy()
-            end
-        end)
+        if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke")
+            or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Beam")
+            or inst:IsA("Highlight") or inst:IsA("Light") then
+            pcall(disableEffectInst, inst)
+        else
+            pcall(destroyInst, inst)
+        end
         return
     end
 
@@ -652,61 +647,51 @@ local function optimizeObjectForFPS(inst)
         return
     end
 
-    -- Strip cosmetic clutter on non-unit objects
-    if inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance")
-        or inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") or inst:IsA("Accessory")
-        or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("ShirtGraphic") or inst:IsA("CharacterMesh") then
-        pcall(function() inst:Destroy() end)
-        return
-    end
-
     local lname = string.lower(inst.Name)
-    if inst.Parent == Workspace and DELETE_CONTAINERS[lname] then
-        if ENEMY_CONTAINERS[lname] then
+    if inst.Parent == Workspace then
+        if ENEMY_CONTAINERS[lname] or FX_CONTAINERS[lname] then
             pcall(function() inst:ClearAllChildren() end)
-        else
-            pcall(function() inst:Destroy() end)
+            return
         end
-        return
     end
 
     local cur = inst.Parent
     while cur and cur ~= Workspace do
-        if ENEMY_CONTAINERS[string.lower(cur.Name)] then
-            pcall(function() inst:Destroy() end)
+        local cName = string.lower(cur.Name)
+        if ENEMY_CONTAINERS[cName] or FX_CONTAINERS[cName] then
+            pcall(destroyInst, inst)
             return
         end
         cur = cur.Parent
     end
 
-    -- In match: wipe map geometry and spawned mobs, leaving units + player + logic folders intact
+    -- Delete spawned enemy models (but NEVER delete map folders/parts that game end-scripts may read)
     if not isInLobby() then
         local uf = isInUnitFolder(inst)
         if uf then
             if inst:IsA("Model") and not isPlacedUnitModel(inst) then
-                pcall(function() inst:Destroy() end)
+                pcall(destroyInst, inst)
             end
             return
         end
 
         if inst:IsA("Model") then
-            pcall(function() inst:Destroy() end)
-            return
-        elseif inst.Parent == Workspace and (inst:IsA("BasePart") or inst:IsA("MeshPart")) then
-            pcall(function() inst:Destroy() end)
-            return
-        elseif inst.Parent == Workspace and inst:IsA("Folder") then
-            if lname ~= "_units" and lname ~= "units" and not isLogicContainer(inst) then
-                pcall(function() inst:Destroy() end)
+            if inst:FindFirstChildOfClass("Humanoid") or inst:FindFirstChildOfClass("AnimationController") then
+                pcall(destroyInst, inst)
                 return
             end
         end
     end
 
-    if inst:IsA("BasePart") then
+    -- Hide map/world decals & parts cleanly instead of :Destroy() so end-of-match / replay scripts stay healthy
+    if inst:IsA("Decal") or inst:IsA("Texture") then
+        pcall(function() inst.Transparency = 1 end)
+    elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+        pcall(function() inst.Enabled = false end)
+    elseif inst:IsA("BasePart") then
         pcall(function()
+            inst.Transparency = 1
             inst.CastShadow = false
-            inst.Material = Enum.Material.SmoothPlastic
             inst.Reflectance = 0
         end)
     end
@@ -730,7 +715,6 @@ local function sweepWorkspaceForFPS()
 
     for _, inst in ipairs(Lighting:GetChildren()) do optimizeObjectForFPS(inst) end
 
-    -- Fast top-level sweep: destroy map folders/parts in one call without scanning their descendants
     for _, child in ipairs(Workspace:GetChildren()) do
         if child and child.Parent then
             local lname = string.lower(child.Name)
@@ -738,26 +722,12 @@ local function sweepWorkspaceForFPS()
                 -- protected
             elseif lname == "_data" or lname == "_lobbies" then
                 -- protected
-            elseif ENEMY_CONTAINERS[lname] then
+            elseif ENEMY_CONTAINERS[lname] or FX_CONTAINERS[lname] then
                 pcall(function() child:ClearAllChildren() end)
-            elseif lname == "_units" or lname == "units" then
+            else
+                optimizeObjectForFPS(child)
                 for _, d in ipairs(child:GetDescendants()) do
                     if d and d.Parent then optimizeObjectForFPS(d) end
-                end
-            else
-                local isPlayerChar = false
-                for _, plr in ipairs(Players:GetPlayers()) do
-                    if plr.Character == child then
-                        isPlayerChar = true
-                        break
-                    end
-                end
-                if isPlayerChar then
-                    for _, d in ipairs(child:GetDescendants()) do
-                        if d and d.Parent then optimizeObjectForFPS(d) end
-                    end
-                else
-                    optimizeObjectForFPS(child)
                 end
             end
         end
@@ -768,21 +738,6 @@ local function applyFpsCap(cap)
     Config.FpsCap = cap or 0
     if setfpscap then
         pcall(setfpscap, Config.FpsCap)
-    end
-end
-
-local function disableEffectInst(inst)
-    inst.Enabled = false
-end
-
-local function muteSoundInst(inst)
-    inst.Volume = 0
-    inst:Stop()
-end
-
-local function destroyInst(inst)
-    if inst and inst.Parent then
-        inst:Destroy()
     end
 end
 
@@ -856,16 +811,13 @@ local function setSuperBoostFPS(enabled)
 
                 if inst:IsA("Model") then
                     local pName = string.lower(parent.Name)
-                    if ENEMY_CONTAINERS[pName] then
+                    if ENEMY_CONTAINERS[pName] or FX_CONTAINERS[pName] then
                         task.defer(destroyInst, inst)
                     elseif pName == "_units" or pName == "units" or parent == Workspace then
                         pendingFpsModels[inst] = os.clock() + 0.25
                     end
-                elseif parent == Workspace and (inst:IsA("BasePart") or inst:IsA("MeshPart") or inst:IsA("Folder")) then
-                    local lname = string.lower(inst.Name)
-                    if lname ~= "_units" and lname ~= "units" and lname ~= "_lobbies" and lname ~= "_data" then
-                        task.defer(optimizeObjectForFPS, inst)
-                    end
+                elseif parent == Workspace and (inst:IsA("BasePart") or inst:IsA("MeshPart")) then
+                    task.defer(optimizeObjectForFPS, inst)
                 end
             end))
             table.insert(fpsConnections, Lighting.DescendantAdded:Connect(function(inst)
@@ -2231,12 +2183,29 @@ local function handleMatch()
 
             if Config.OnMatchEnd == "Replay" then
                 queueScriptForTeleport("Replay")
-                for _, rn in ipairs(Config.Remotes.ReplayCandidates) do
-                    local r = getEndpoint(rn)
-                    if r then task.spawn(invokeOrFire, r) end
+                local function fireAllReplayRemotes()
+                    local seen = {}
+                    for _, rn in ipairs(Config.Remotes.ReplayCandidates) do
+                        local r = getEndpoint(rn)
+                        if r and not seen[r] then seen[r] = true; task.spawn(invokeOrFire, r) end
+                    end
+                    local root = ReplicatedStorage:FindFirstChild(Config.Remotes.EndpointsRoot)
+                    local c2s = root and root:FindFirstChild(Config.Remotes.ClientToServer)
+                    if c2s then
+                        for _, ch in ipairs(c2s:GetChildren()) do
+                            if (ch:IsA("RemoteEvent") or ch:IsA("RemoteFunction")) and not seen[ch] then
+                                if string.find(string.lower(ch.Name), "replay", 1, true) then
+                                    seen[ch] = true
+                                    task.spawn(invokeOrFire, ch)
+                                end
+                            end
+                        end
+                    end
                 end
+
+                fireAllReplayRemotes()
                 local rb = findVisibleButton(function(_, texts)
-                    return hasExactText(texts, "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep")
+                    return hasExactText(texts, "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep", "play again", "retry")
                         or (hasSubText(texts, "chơi lại", "choi lai", "replay") and not hasSubText(texts, "auto"))
                 end)
                 if rb then clickGuiButton(rb) end
@@ -2247,25 +2216,24 @@ local function handleMatch()
                 globalPlacePauseUntil, globalUpgradePauseUntil = 0, 0
                 table.clear(maxedUnits); table.clear(failedUpgradeYen); table.clear(unitRetryAfter)
 
-                local clearEnd = os.clock() + 12.0
+                local clearEnd = os.clock() + 14.0
+                local lastReplayRemote = os.clock()
                 while isActive() and not isInLobby() and os.clock() < clearEnd and isResultsVisible() do
                     if findClickAnywhereLabel() then
                         dismissClickAnywhere()
                     else
                         local b = findVisibleButton(function(_, texts)
-                            return hasExactText(texts, "tiếp theo", "tiep theo", "next", "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep")
+                            return hasExactText(texts, "tiếp theo", "tiep theo", "next", "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep", "play again", "retry")
                                 or (hasSubText(texts, "chơi lại", "choi lai", "replay") and not hasSubText(texts, "auto"))
                         end)
                         if b then
                             clickGuiButton(b)
-                        else
-                            for _, rn in ipairs(Config.Remotes.ReplayCandidates) do
-                                local r = getEndpoint(rn)
-                                if r then task.spawn(invokeOrFire, r) end
-                            end
+                        elseif (os.clock() - lastReplayRemote) >= 2.0 then
+                            lastReplayRemote = os.clock()
+                            fireAllReplayRemotes()
                         end
                     end
-                    task.wait(0.4)
+                    task.wait(0.45)
                 end
                 if isActive() and not isInLobby() then
                     cachedMatchSpots = buildRectSpots()
