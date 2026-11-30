@@ -61,8 +61,8 @@ local Config = {
     AutoPlace = true,
     AutoUpgrade = true,
     AnchorPosition = Vector3.new(-2945.56, 94.81, -692.66),
-    PlaceSpacingX = 3.4,
-    PlaceSpacingZ = 3.4,
+    PlaceSpacingX = 3.0,
+    PlaceSpacingZ = 3.0,
     MaxPlaceUnits = 6,
     MaxUpgrade = 0,                -- 0 = Max
     AutoPlayDelay = 0.35,
@@ -186,6 +186,7 @@ local fpsFloorPart = nil
 local fpsBoostApplied = false
 local fpsBoostReady = false
 local savedLighting = nil
+local pendingFpsModels = {}
 
 local cachedMatchSpots = nil
 local cachedWorkingUnitId = nil
@@ -489,16 +490,16 @@ local function ensureSafetyFloor()
     if not fpsFloorPart or not fpsFloorPart.Parent then
         local p = Instance.new("Part")
         p.Name = "_AA_FPS_Floor"
-        p.Size = Vector3.new(120, 2, 120)
+        p.Size = Vector3.new(2048, 4, 2048)
         p.Anchored = true
         p.CanCollide = true
         p.Transparency = 1
         p.CastShadow = false
-        p.CFrame = CFrame.new(root.Position.X, root.Position.Y - 4, root.Position.Z)
+        p.CFrame = CFrame.new(root.Position.X, root.Position.Y - 4.2, root.Position.Z)
         p.Parent = Workspace
         fpsFloorPart = p
-    elseif (root.Position - fpsFloorPart.Position).Magnitude > 40 then
-        fpsFloorPart.CFrame = CFrame.new(root.Position.X, root.Position.Y - 4, root.Position.Z)
+    elseif math.abs(root.Position.X - fpsFloorPart.Position.X) > 400 or math.abs(root.Position.Z - fpsFloorPart.Position.Z) > 400 then
+        fpsFloorPart.CFrame = CFrame.new(root.Position.X, fpsFloorPart.Position.Y, root.Position.Z)
     end
 end
 
@@ -770,6 +771,34 @@ local function applyFpsCap(cap)
     end
 end
 
+local function disableEffectInst(inst)
+    inst.Enabled = false
+end
+
+local function muteSoundInst(inst)
+    inst.Volume = 0
+    inst:Stop()
+end
+
+local function destroyInst(inst)
+    if inst and inst.Parent then
+        inst:Destroy()
+    end
+end
+
+local function flushPendingFpsModels()
+    if not Config.SuperBoostFPS or not fpsBoostReady then return end
+    local now = os.clock()
+    for inst, readyAt in pairs(pendingFpsModels) do
+        if now >= readyAt then
+            pendingFpsModels[inst] = nil
+            if inst and inst.Parent then
+                optimizeObjectForFPS(inst)
+            end
+        end
+    end
+end
+
 local function setSuperBoostFPS(enabled)
     Config.SuperBoostFPS = enabled
     if enabled then
@@ -778,6 +807,8 @@ local function setSuperBoostFPS(enabled)
                 GlobalShadows = Lighting.GlobalShadows,
                 FogEnd = Lighting.FogEnd,
                 Brightness = Lighting.Brightness,
+                Ambient = Lighting.Ambient,
+                OutdoorAmbient = Lighting.OutdoorAmbient,
             }
         end
         pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
@@ -786,11 +817,14 @@ local function setSuperBoostFPS(enabled)
         pcall(function()
             Lighting.GlobalShadows = false
             Lighting.FogEnd = 9e9
-            Lighting.Brightness = 0
+            Lighting.Brightness = 1
+            Lighting.Ambient = Color3.fromRGB(165, 165, 165)
+            Lighting.OutdoorAmbient = Color3.fromRGB(165, 165, 165)
             Lighting.EnvironmentDiffuseScale = 0
             Lighting.EnvironmentSpecularScale = 0
         end)
         sweepWorkspaceForFPS()
+        table.clear(pendingFpsModels)
         fpsBoostReady = true
         if #fpsConnections == 0 then
             table.insert(fpsConnections, Workspace.DescendantAdded:Connect(function(inst)
@@ -800,13 +834,13 @@ local function setSuperBoostFPS(enabled)
                 if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke")
                     or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Beam")
                     or inst:IsA("Highlight") or inst:IsA("Light") then
-                    pcall(function() inst.Enabled = false end)
+                    pcall(disableEffectInst, inst)
                     return
                 elseif inst:IsA("Sound") then
-                    pcall(function() inst.Volume = 0; inst:Stop() end)
+                    pcall(muteSoundInst, inst)
                     return
                 elseif inst:IsA("Explosion") or inst:IsA("SelectionBox") or inst:IsA("SelectionSphere") then
-                    task.defer(function() if inst.Parent then pcall(inst.Destroy, inst) end end)
+                    task.defer(destroyInst, inst)
                     return
                 end
 
@@ -823,9 +857,9 @@ local function setSuperBoostFPS(enabled)
                 if inst:IsA("Model") then
                     local pName = string.lower(parent.Name)
                     if ENEMY_CONTAINERS[pName] then
-                        task.defer(function() if inst.Parent then pcall(inst.Destroy, inst) end end)
+                        task.defer(destroyInst, inst)
                     elseif pName == "_units" or pName == "units" or parent == Workspace then
-                        task.delay(0.25, optimizeObjectForFPS, inst)
+                        pendingFpsModels[inst] = os.clock() + 0.25
                     end
                 elseif parent == Workspace and (inst:IsA("BasePart") or inst:IsA("MeshPart") or inst:IsA("Folder")) then
                     local lname = string.lower(inst.Name)
@@ -844,6 +878,7 @@ local function setSuperBoostFPS(enabled)
         log("Super Boost FPS: ON")
     else
         fpsBoostReady = false
+        table.clear(pendingFpsModels)
         for _, c in ipairs(fpsConnections) do pcall(function() c:Disconnect() end) end
         table.clear(fpsConnections)
         removeSafetyFloor()
@@ -852,6 +887,8 @@ local function setSuperBoostFPS(enabled)
                 Lighting.GlobalShadows = savedLighting.GlobalShadows
                 Lighting.FogEnd = savedLighting.FogEnd
                 Lighting.Brightness = savedLighting.Brightness
+                Lighting.Ambient = savedLighting.Ambient
+                Lighting.OutdoorAmbient = savedLighting.OutdoorAmbient
             end)
             pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic end)
         end
@@ -1584,28 +1621,6 @@ local function hasNotEnoughMoneyToast()
             watchedToastLabels[lbl] = nil
         end
     end
-
-    local now = os.clock()
-    if (now - lastToastScan) < 1.5 then
-        return false
-    end
-    lastToastScan = now
-
-    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if not pg then return false end
-    for _, sg in ipairs(pg:GetChildren()) do
-        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= screenGui then
-            for _, d in ipairs(sg:GetDescendants()) do
-                if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.9 then
-                    local t = normalizeText(d.Text)
-                    if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
-                        watchedToastLabels[d] = true
-                        return true
-                    end
-                end
-            end
-        end
-    end
     return false
 end
 
@@ -1988,7 +2003,7 @@ local function trySkipWave()
     if fin and fin:IsA("BoolValue") and fin.Value then return end
 
     local now = os.clock()
-    local interval = cachedSkipBtn and 0.25 or 0.4
+    local interval = cachedSkipBtn and 0.25 or 0.5
     if (now - lastSkipAttempt) < interval then return end
     lastSkipAttempt = now
 
@@ -2003,7 +2018,7 @@ local function trySkipWave()
         cachedSkipBtn = nil
     end
 
-    if not cachedSkipBtn and (skipGuiDirty or (now - lastSkipGuiScan) >= 1.2) then
+    if not cachedSkipBtn and (skipGuiDirty or (now - lastSkipGuiScan) >= 2.5) then
         skipGuiDirty = false
         lastSkipGuiScan = now
         local btn = findVisibleButton(isSkipButton)
@@ -2013,11 +2028,12 @@ local function trySkipWave()
         end
     end
 
-    local remoteInterval = cachedSkipBtn and 0.35 or 0.8
+    local remoteInterval = cachedSkipBtn and 0.4 or 1.2
     if (now - lastSkipRemoteAttempt) >= remoteInterval then
         lastSkipRemoteAttempt = now
-        for _, r in ipairs(getSkipRemotes()) do
-            task.spawn(invokeOrFire, r)
+        local skipRem = getSkipRemotes()[1]
+        if skipRem then
+            task.spawn(invokeOrFire, skipRem)
         end
     end
 end
@@ -2101,7 +2117,7 @@ local function isResultsVisible()
     end
 
     local now = os.clock()
-    if (now - lastResultGuiScan) < 1.2 then
+    if (now - lastResultGuiScan) < 4.5 then
         return false
     end
     lastResultGuiScan = now
@@ -2158,6 +2174,7 @@ local function handleMatch()
     while isActive() and not isInLobby() do
         if Config.SuperBoostFPS then
             ensureSafetyFloor()
+            flushPendingFpsModels()
         end
 
         if Config.AutoVoteStart and not voted then
