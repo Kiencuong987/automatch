@@ -184,6 +184,7 @@ local startupDone = false
 local teleportQueued = false
 local fpsFloorPart = nil
 local fpsBoostApplied = false
+local fpsBoostReady = false
 local savedLighting = nil
 
 local cachedMatchSpots = nil
@@ -711,7 +712,7 @@ local function optimizeObjectForFPS(inst)
 end
 
 local function sweepWorkspaceForFPS()
-    if not Config.SuperBoostFPS or isGameLoading() then return end
+    if not Config.SuperBoostFPS then return end
     ensureSafetyFloor()
 
     local terrain = Workspace:FindFirstChildOfClass("Terrain")
@@ -790,27 +791,51 @@ local function setSuperBoostFPS(enabled)
             Lighting.EnvironmentSpecularScale = 0
         end)
         sweepWorkspaceForFPS()
+        fpsBoostReady = true
         if #fpsConnections == 0 then
             table.insert(fpsConnections, Workspace.DescendantAdded:Connect(function(inst)
-                if not Config.SuperBoostFPS or inst == fpsFloorPart or isGameLoading() then return end
+                if not Config.SuperBoostFPS or not fpsBoostReady or inst == fpsFloorPart then return end
+
+                -- Zero-allocation fast path for effects & sounds
+                if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke")
+                    or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Beam")
+                    or inst:IsA("Highlight") or inst:IsA("Light") then
+                    pcall(function() inst.Enabled = false end)
+                    return
+                elseif inst:IsA("Sound") then
+                    pcall(function() inst.Volume = 0; inst:Stop() end)
+                    return
+                elseif inst:IsA("Explosion") or inst:IsA("SelectionBox") or inst:IsA("SelectionSphere") then
+                    task.defer(function() if inst.Parent then pcall(inst.Destroy, inst) end end)
+                    return
+                end
+
+                local parent = inst.Parent
+                if not parent then return end
+
                 local dataFolder = Workspace:FindFirstChild("_DATA")
                 if dataFolder then
-                    if inst:IsDescendantOf(dataFolder) then return end
+                    if inst == dataFolder or inst:IsDescendantOf(dataFolder) then return end
                     local fin = dataFolder:FindFirstChild("GameFinished")
                     if fin and fin:IsA("BoolValue") and fin.Value then return end
                 end
-                if isPureEffectObject(inst) then
-                    task.defer(optimizeObjectForFPS, inst)
-                    return
-                end
+
                 if inst:IsA("Model") then
-                    task.delay(0.25, optimizeObjectForFPS, inst)
-                else
-                    task.defer(optimizeObjectForFPS, inst)
+                    local pName = string.lower(parent.Name)
+                    if ENEMY_CONTAINERS[pName] then
+                        task.defer(function() if inst.Parent then pcall(inst.Destroy, inst) end end)
+                    elseif pName == "_units" or pName == "units" or parent == Workspace then
+                        task.delay(0.25, optimizeObjectForFPS, inst)
+                    end
+                elseif parent == Workspace and (inst:IsA("BasePart") or inst:IsA("MeshPart") or inst:IsA("Folder")) then
+                    local lname = string.lower(inst.Name)
+                    if lname ~= "_units" and lname ~= "units" and lname ~= "_lobbies" and lname ~= "_data" then
+                        task.defer(optimizeObjectForFPS, inst)
+                    end
                 end
             end))
             table.insert(fpsConnections, Lighting.DescendantAdded:Connect(function(inst)
-                if Config.SuperBoostFPS then
+                if Config.SuperBoostFPS and fpsBoostReady then
                     task.defer(optimizeObjectForFPS, inst)
                 end
             end))
@@ -818,6 +843,7 @@ local function setSuperBoostFPS(enabled)
         fpsBoostApplied = true
         log("Super Boost FPS: ON")
     else
+        fpsBoostReady = false
         for _, c in ipairs(fpsConnections) do pcall(function() c:Disconnect() end) end
         table.clear(fpsConnections)
         removeSafetyFloor()
@@ -1761,6 +1787,9 @@ local function tryPlaceUnits(ownedCount)
                         globalPlacePauseUntil = os.clock() + 3.0
                         stopAll = true
                         break
+                    elseif string.find(low, "cannot place", 1, true) or string.find(low, "can't place", 1, true) then
+                        blockedSpots[spotIdx] = true
+                        break
                     elseif string.find(low, "money", 1, true) or string.find(low, "yen", 1, true) or string.find(low, "afford", 1, true) then
                         globalPlacePauseUntil = os.clock() + 1.2
                         moneyErr, stopAll = true, true
@@ -2252,15 +2281,15 @@ if not uiOk then
     return
 end
 if Config.FpsCap and Config.FpsCap > 0 then applyFpsCap(Config.FpsCap) end
-if Config.SuperBoostFPS then
+if Config.SuperBoostFPS and isInLobby() then
     task.spawn(function()
         local waitEnd = os.clock() + 25
-        while running and Config.SuperBoostFPS and isGameLoading() and os.clock() < waitEnd do
+        while running and Config.SuperBoostFPS and isInLobby() and isGameLoading() and os.clock() < waitEnd do
             task.wait(0.35)
         end
-        if running and Config.SuperBoostFPS then
+        if running and Config.SuperBoostFPS and isInLobby() then
             task.wait(1.0)
-            if running and Config.SuperBoostFPS then
+            if running and Config.SuperBoostFPS and isInLobby() then
                 setSuperBoostFPS(true)
             end
         end
