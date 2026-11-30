@@ -636,6 +636,15 @@ local function optimizeObjectForFPS(inst)
         return
     end
 
+    -- Hide overhead unit stat cards / world billboards while leaving player character nametag intact
+    if inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+        local char = LocalPlayer and LocalPlayer.Character
+        if not (char and inst:IsDescendantOf(char)) then
+            pcall(disableEffectInst, inst)
+        end
+        return
+    end
+
     -- Keep placed units (and players / _LOBBIES / _DATA) intact; only simplify BaseParts
     if isProtectedObject(inst) then
         if inst:IsA("BasePart") then
@@ -790,6 +799,12 @@ local function setSuperBoostFPS(enabled)
                     or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Beam")
                     or inst:IsA("Highlight") or inst:IsA("Light") then
                     pcall(disableEffectInst, inst)
+                    return
+                elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+                    local char = LocalPlayer and LocalPlayer.Character
+                    if not (char and inst:IsDescendantOf(char)) then
+                        pcall(disableEffectInst, inst)
+                    end
                     return
                 elseif inst:IsA("Sound") then
                     pcall(muteSoundInst, inst)
@@ -1788,7 +1803,7 @@ local function tryPlaceUnits(ownedCount)
             if placedHere then
                 task.wait(0.05)
             elseif not moneyErr then
-                if cachedWorkingUnitId and (not cy or cy >= 450) and not hasNotEnoughMoneyToast() then
+                if cachedWorkingUnitId and (not cy or cy >= 300) and not hasNotEnoughMoneyToast() then
                     blockedSpots[spotIdx] = true
                 elseif not cachedWorkingUnitId and spotIdx >= 3 then
                     break
