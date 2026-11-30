@@ -21,6 +21,7 @@ local GuiService = safeGetService("GuiService")
 local StarterGui = safeGetService("StarterGui")
 local Lighting = game:GetService("Lighting")
 local CoreGui = safeGetService("CoreGui")
+local HttpService = safeGetService("HttpService")
 local Workspace = game:GetService("Workspace")
 
 if not game:IsLoaded() then
@@ -68,6 +69,7 @@ local Config = {
 
     -- FPS Boost (default OFF)
     SuperBoostFPS = false,
+    FpsCap = 0,                    -- 0 = Off, 60, 30, 15
 
     -- Cross-server persistence
     AutoQueueOnTeleport = true,
@@ -94,17 +96,74 @@ local Config = {
     },
 }
 
-if getgenv and type(getgenv()._AA_QueuedConfig) == "table" then
-    local q = getgenv()._AA_QueuedConfig
-    for k, v in pairs(q) do
+local CONFIG_DIR = "AA_AutoMatch"
+local PERSISTED_KEYS = {
+    "Enabled", "AutoDismissPopups", "AutoEquipUnit", "TargetUnit",
+    "LobbyGroup", "LevelId", "Difficulty", "FriendsOnly", "IsInfinite",
+    "AutoVoteStart", "AutoSkipWave", "OnMatchEnd",
+    "AutoPlace", "AutoUpgrade", "PlaceSpacingX", "PlaceSpacingZ",
+    "MaxPlaceUnits", "MaxUpgrade", "SuperBoostFPS", "FpsCap", "AutoQueueOnTeleport",
+}
+
+local function getConfigFilePath()
+    local rawName = (LocalPlayer and LocalPlayer.Name) or tostring((LocalPlayer and LocalPlayer.UserId) or "default")
+    local safeName = string.gsub(rawName, "[^%w_%-]", "_")
+    return CONFIG_DIR .. "/" .. safeName .. ".json"
+end
+
+local function saveAccountConfig()
+    if not (writefile and HttpService) then return false end
+    return pcall(function()
+        if isfolder and makefolder and not isfolder(CONFIG_DIR) then
+            makefolder(CONFIG_DIR)
+        end
+        local data = {}
+        for _, k in ipairs(PERSISTED_KEYS) do
+            data[k] = Config[k]
+        end
+        local a = Config.AnchorPosition
+        data.AnchorX, data.AnchorY, data.AnchorZ = a.X, a.Y, a.Z
+        writefile(getConfigFilePath(), HttpService:JSONEncode(data))
+    end)
+end
+
+local function applySavedTable(tbl)
+    if type(tbl) ~= "table" then return end
+    for k, v in pairs(tbl) do
         if k ~= "AnchorX" and k ~= "AnchorY" and k ~= "AnchorZ" and Config[k] ~= nil then
             Config[k] = v
         end
     end
-    if type(q.AnchorX) == "number" and type(q.AnchorY) == "number" and type(q.AnchorZ) == "number" then
-        Config.AnchorPosition = Vector3.new(q.AnchorX, q.AnchorY, q.AnchorZ)
+    if type(tbl.AnchorX) == "number" and type(tbl.AnchorY) == "number" and type(tbl.AnchorZ) == "number" then
+        Config.AnchorPosition = Vector3.new(tbl.AnchorX, tbl.AnchorY, tbl.AnchorZ)
     end
+    Config.IsInfinite = (Config.LobbyGroup == "Infinite")
+end
+
+local function loadAccountConfig()
+    local filePath = getConfigFilePath()
+    local loaded = false
+    if isfile and readfile and HttpService and isfile(filePath) then
+        local ok, raw = pcall(readfile, filePath)
+        if ok and type(raw) == "string" and raw ~= "" then
+            local okDec, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
+            if okDec and type(decoded) == "table" then
+                applySavedTable(decoded)
+                loaded = true
+            end
+        end
+    end
+    if not loaded then
+        saveAccountConfig()
+    end
+end
+
+loadAccountConfig()
+
+if getgenv and type(getgenv()._AA_QueuedConfig) == "table" then
+    applySavedTable(getgenv()._AA_QueuedConfig)
     getgenv()._AA_QueuedConfig = nil
+    saveAccountConfig()
 end
 
 local LOBBY_GROUPS = { "Story", "Infinite", "Raid", "Challenge" }
@@ -112,6 +171,7 @@ local DIFFICULTIES = { "Normal", "Hard" }
 local END_ACTIONS = { "Replay", "Lobby", "Stop" }
 local MAX_PLACE_OPTIONS = { 1, 2, 3, 4, 5, 6, 8 }
 local MAX_UPGRADE_OPTIONS = { 3, 5, 8, 10, 0 }
+local FPS_CAP_OPTIONS = { 0, 60, 30, 15 }
 
 local running = true
 local connections = {}
@@ -632,6 +692,13 @@ local function sweepWorkspaceForFPS()
     end
 end
 
+local function applyFpsCap(cap)
+    Config.FpsCap = cap or 0
+    if setfpscap then
+        pcall(setfpscap, Config.FpsCap)
+    end
+end
+
 local function setSuperBoostFPS(enabled)
     Config.SuperBoostFPS = enabled
     if enabled then
@@ -712,7 +779,7 @@ if getgenv then
         FriendsOnly = %s, IsInfinite = %s, AutoVoteStart = %s, AutoSkipWave = %s,
         OnMatchEnd = %q, AutoPlace = %s, AutoUpgrade = %s,
         PlaceSpacingX = %s, PlaceSpacingZ = %s, MaxPlaceUnits = %d, MaxUpgrade = %d,
-        SuperBoostFPS = %s, AutoQueueOnTeleport = %s,
+        SuperBoostFPS = %s, FpsCap = %d, AutoQueueOnTeleport = %s,
         AnchorX = %.4f, AnchorY = %.4f, AnchorZ = %.4f,
     }
 end
@@ -731,7 +798,7 @@ end
         tostring(Config.FriendsOnly), tostring(Config.IsInfinite), tostring(Config.AutoVoteStart), tostring(Config.AutoSkipWave),
         tostring(Config.OnMatchEnd), tostring(Config.AutoPlace), tostring(Config.AutoUpgrade),
         tostring(Config.PlaceSpacingX), tostring(Config.PlaceSpacingZ), Config.MaxPlaceUnits, Config.MaxUpgrade,
-        tostring(Config.SuperBoostFPS), tostring(Config.AutoQueueOnTeleport),
+        tostring(Config.SuperBoostFPS), tonumber(Config.FpsCap) or 0, tostring(Config.AutoQueueOnTeleport),
         a.X, a.Y, a.Z, tostring(Config.ScriptUrl)
     )
 
@@ -791,6 +858,9 @@ local function refreshUI()
     styleToggle(uiRefs.FpsBtn, Config.SuperBoostFPS)
     styleToggle(uiRefs.TeleportBtn, Config.AutoQueueOnTeleport)
 
+    if uiRefs.FpsCapBtn and uiRefs.FpsCapBtn.Parent then
+        uiRefs.FpsCapBtn.Text = (Config.FpsCap == 0) and "Off" or (tostring(Config.FpsCap) .. " FPS")
+    end
     if uiRefs.ModeBtn and uiRefs.ModeBtn.Parent then uiRefs.ModeBtn.Text = Config.LobbyGroup end
     if uiRefs.DiffBtn and uiRefs.DiffBtn.Parent then uiRefs.DiffBtn.Text = Config.Difficulty end
     if uiRefs.EndBtn and uiRefs.EndBtn.Parent then uiRefs.EndBtn.Text = Config.OnMatchEnd end
@@ -876,7 +946,7 @@ local function buildUI()
     end
     screenGui = gui
 
-    local PANEL_W, HEADER_H, BODY_H, CONTENT_H = 286, 32, 266, 526
+    local PANEL_W, HEADER_H, BODY_H, CONTENT_H = 286, 32, 266, 554
     local main = Instance.new("Frame")
     main.Size = UDim2.new(0, PANEL_W, 0, HEADER_H + BODY_H)
     main.Position = UDim2.new(0, 20, 0.5, -(HEADER_H + BODY_H) / 2)
@@ -1030,11 +1100,12 @@ local function buildUI()
     uiRefs.SkipBtn = addRow(396, "Auto Skip Wave", false, "ON")
     uiRefs.FriendsBtn = addRow(424, "Friends Only", false, "ON")
     uiRefs.FpsBtn = addRow(452, "Super Boost FPS", false, "OFF")
-    uiRefs.TeleportBtn = addRow(480, "Keep On Teleport", false, "ON")
+    uiRefs.FpsCapBtn = addRow(480, "FPS Cap", false, "Off")
+    uiRefs.TeleportBtn = addRow(508, "Keep On Teleport", false, "ON")
 
     local hint = Instance.new("TextLabel")
     hint.Size = UDim2.new(1, -6, 0, 16)
-    hint.Position = UDim2.new(0, 3, 0, 508)
+    hint.Position = UDim2.new(0, 3, 0, 536)
     hint.BackgroundTransparency = 1
     hint.Text = "RightShift: Show/Hide UI"
     hint.TextColor3 = Color3.fromRGB(122, 130, 148)
@@ -1046,51 +1117,56 @@ local function buildUI()
         Config.Enabled = not Config.Enabled
         Config.IsInfinite = (Config.LobbyGroup == "Infinite")
         setStatus(Config.Enabled and "Running..." or "Paused")
+        saveAccountConfig()
         refreshUI()
     end))
     trackConn(uiRefs.ModeBtn.MouseButton1Click:Connect(function()
         Config.LobbyGroup = cycleOption(LOBBY_GROUPS, Config.LobbyGroup)
         Config.IsInfinite = (Config.LobbyGroup == "Infinite")
+        saveAccountConfig()
         refreshUI()
     end))
     trackConn(levelBox.FocusLost:Connect(function()
         local t = string.match(levelBox.Text, "^%s*(.-)%s*$") or ""
-        if t ~= "" then Config.LevelId = t else levelBox.Text = Config.LevelId end
+        if t ~= "" then Config.LevelId = t; saveAccountConfig() else levelBox.Text = Config.LevelId end
     end))
     trackConn(unitBox.FocusLost:Connect(function()
         local t = string.match(unitBox.Text, "^%s*(.-)%s*$") or ""
-        if t ~= "" then Config.TargetUnit = t; startupDone = false else unitBox.Text = Config.TargetUnit end
+        if t ~= "" then Config.TargetUnit = t; startupDone = false; saveAccountConfig() else unitBox.Text = Config.TargetUnit end
     end))
     trackConn(uiRefs.DiffBtn.MouseButton1Click:Connect(function()
-        Config.Difficulty = cycleOption(DIFFICULTIES, Config.Difficulty); refreshUI()
+        Config.Difficulty = cycleOption(DIFFICULTIES, Config.Difficulty); saveAccountConfig(); refreshUI()
     end))
     trackConn(uiRefs.EndBtn.MouseButton1Click:Connect(function()
-        Config.OnMatchEnd = cycleOption(END_ACTIONS, Config.OnMatchEnd); refreshUI()
+        Config.OnMatchEnd = cycleOption(END_ACTIONS, Config.OnMatchEnd); saveAccountConfig(); refreshUI()
     end))
     trackConn(uiRefs.StartupBtn.MouseButton1Click:Connect(function()
         local nv = not (Config.AutoDismissPopups or Config.AutoEquipUnit)
         Config.AutoDismissPopups, Config.AutoEquipUnit = nv, nv
         if nv then startupDone = false end
+        saveAccountConfig()
         refreshUI()
     end))
-    trackConn(uiRefs.AutoPlaceBtn.MouseButton1Click:Connect(function() Config.AutoPlace = not Config.AutoPlace; refreshUI() end))
-    trackConn(uiRefs.AutoUpgradeBtn.MouseButton1Click:Connect(function() Config.AutoUpgrade = not Config.AutoUpgrade; refreshUI() end))
-    trackConn(uiRefs.MaxPlaceBtn.MouseButton1Click:Connect(function() Config.MaxPlaceUnits = cycleOption(MAX_PLACE_OPTIONS, Config.MaxPlaceUnits); refreshUI() end))
-    trackConn(uiRefs.MaxUpgBtn.MouseButton1Click:Connect(function() Config.MaxUpgrade = cycleOption(MAX_UPGRADE_OPTIONS, Config.MaxUpgrade); refreshUI() end))
+    trackConn(uiRefs.AutoPlaceBtn.MouseButton1Click:Connect(function() Config.AutoPlace = not Config.AutoPlace; saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.AutoUpgradeBtn.MouseButton1Click:Connect(function() Config.AutoUpgrade = not Config.AutoUpgrade; saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.MaxPlaceBtn.MouseButton1Click:Connect(function() Config.MaxPlaceUnits = cycleOption(MAX_PLACE_OPTIONS, Config.MaxPlaceUnits); saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.MaxUpgBtn.MouseButton1Click:Connect(function() Config.MaxUpgrade = cycleOption(MAX_UPGRADE_OPTIONS, Config.MaxUpgrade); saveAccountConfig(); refreshUI() end))
     trackConn(anchorBtn.MouseButton1Click:Connect(function()
         local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
         if root then
             Config.AnchorPosition = root.Position
             cachedMatchSpots = nil
             table.clear(blockedSpots)
+            saveAccountConfig()
             setStatus(string.format("Anchor: %.1f, %.1f, %.1f", root.Position.X, root.Position.Y, root.Position.Z))
         end
     end))
-    trackConn(uiRefs.VoteBtn.MouseButton1Click:Connect(function() Config.AutoVoteStart = not Config.AutoVoteStart; refreshUI() end))
-    trackConn(uiRefs.SkipBtn.MouseButton1Click:Connect(function() Config.AutoSkipWave = not Config.AutoSkipWave; refreshUI() end))
-    trackConn(uiRefs.FriendsBtn.MouseButton1Click:Connect(function() Config.FriendsOnly = not Config.FriendsOnly; refreshUI() end))
-    trackConn(uiRefs.FpsBtn.MouseButton1Click:Connect(function() setSuperBoostFPS(not Config.SuperBoostFPS); refreshUI() end))
-    trackConn(uiRefs.TeleportBtn.MouseButton1Click:Connect(function() Config.AutoQueueOnTeleport = not Config.AutoQueueOnTeleport; refreshUI() end))
+    trackConn(uiRefs.VoteBtn.MouseButton1Click:Connect(function() Config.AutoVoteStart = not Config.AutoVoteStart; saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.SkipBtn.MouseButton1Click:Connect(function() Config.AutoSkipWave = not Config.AutoSkipWave; saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.FriendsBtn.MouseButton1Click:Connect(function() Config.FriendsOnly = not Config.FriendsOnly; saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.FpsBtn.MouseButton1Click:Connect(function() setSuperBoostFPS(not Config.SuperBoostFPS); saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.FpsCapBtn.MouseButton1Click:Connect(function() applyFpsCap(cycleOption(FPS_CAP_OPTIONS, Config.FpsCap)); saveAccountConfig(); refreshUI() end))
+    trackConn(uiRefs.TeleportBtn.MouseButton1Click:Connect(function() Config.AutoQueueOnTeleport = not Config.AutoQueueOnTeleport; saveAccountConfig(); refreshUI() end))
 
     local minimized = false
     trackConn(minBtn.MouseButton1Click:Connect(function()
@@ -1439,26 +1515,14 @@ local function installGuiWatcher()
     if not pg then return end
     guiWatcherConnected = true
 
-    local function inspectAddedGui(inst)
-        if not inst or not inst.Parent then return end
-        if screenGui and inst:IsDescendantOf(screenGui) then return end
-        if inst:IsA("TextLabel") or inst:IsA("TextButton") then
-            local t = normalizeText(inst.Text)
-            if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
-                watchedToastLabels[inst] = true
-            elseif string.find(t, "skip", 1, true) or string.find(t, "bỏ qua", 1, true)
-                or string.find(t, "chuyển đợt", 1, true) or t == "yes" or t == "có" then
-                skipGuiDirty = true
-            elseif string.find(t, "nhấp vào bất kỳ", 1, true) or string.find(t, "click anywhere", 1, true) then
-                cachedClickAnywhereLbl = inst
-            end
-        elseif inst:IsA("GuiButton") or inst:IsA("ScreenGui") then
+    trackConn(pg.ChildAdded:Connect(function(child)
+        if child and child ~= screenGui and child:IsA("ScreenGui") then
             skipGuiDirty = true
+            local ln = string.lower(child.Name)
+            if string.find(ln, "result") or string.find(ln, "victory") or string.find(ln, "defeat") or string.find(ln, "reward") then
+                lastResultGuiScan = 0
+            end
         end
-    end
-
-    trackConn(pg.DescendantAdded:Connect(function(inst)
-        task.defer(inspectAddedGui, inst)
     end))
 end
 
@@ -1549,7 +1613,7 @@ local function getUnitIdCandidates()
         end
     end
 
-    if cachedGcIds == nil and getgc then
+    if #prio == 0 and #sec == 0 and cachedGcIds == nil and getgc then
         cachedGcIds = { matched = {}, equipped = {} }
         pcall(function()
             for _, t in ipairs(getgc(true)) do
@@ -1741,9 +1805,9 @@ local function tryUpgradeUnits(owned)
             elseif res == false or (type(res) == "string" and string.find(string.lower(res), "max", 1, true)) then
                 maxedUnits[m] = true
             else
-                if yen then failedUpgradeYen[m] = math.max(failedUpgradeYen[m] or 0, yen + 150) end
-                unitRetryAfter[m] = now + 2.5
-                if hasNotEnoughMoneyToast() then globalUpgradePauseUntil = now + 2.0; return false end
+                if yen then failedUpgradeYen[m] = math.max(failedUpgradeYen[m] or 0, yen + 200) end
+                unitRetryAfter[m] = now + 4.0
+                if hasNotEnoughMoneyToast() then globalUpgradePauseUntil = now + 2.5; return false end
             end
         end
     end
@@ -1821,7 +1885,8 @@ local function trySkipWave()
     if fin and fin:IsA("BoolValue") and fin.Value then return end
 
     local now = os.clock()
-    if (now - lastSkipAttempt) < 0.2 then return end
+    local interval = cachedSkipBtn and 0.25 or 0.4
+    if (now - lastSkipAttempt) < interval then return end
     lastSkipAttempt = now
 
     if cachedSkipBtn and cachedSkipBtn.Parent and isGuiVisible(cachedSkipBtn) then
@@ -1835,7 +1900,7 @@ local function trySkipWave()
         cachedSkipBtn = nil
     end
 
-    if not cachedSkipBtn and (skipGuiDirty or (now - lastSkipGuiScan) >= 1.0) then
+    if not cachedSkipBtn and (skipGuiDirty or (now - lastSkipGuiScan) >= 1.2) then
         skipGuiDirty = false
         lastSkipGuiScan = now
         local btn = findVisibleButton(isSkipButton)
@@ -1845,7 +1910,7 @@ local function trySkipWave()
         end
     end
 
-    local remoteInterval = cachedSkipBtn and 0.25 or 0.6
+    local remoteInterval = cachedSkipBtn and 0.35 or 0.8
     if (now - lastSkipRemoteAttempt) >= remoteInterval then
         lastSkipRemoteAttempt = now
         for _, r in ipairs(getSkipRemotes()) do
@@ -2092,7 +2157,8 @@ if not uiOk then
     return
 end
 if Config.SuperBoostFPS then setSuperBoostFPS(true) end
-notify("AA Auto Match", "Loaded cleanly!", 3)
+if Config.FpsCap and Config.FpsCap > 0 then applyFpsCap(Config.FpsCap) end
+notify("AA Auto Match", "Config: " .. getConfigFilePath(), 3)
 log("Loaded (Mode=%s, Level=%s, Unit=%s, BoostFPS=%s, KeepOnTP=%s)", Config.LobbyGroup, Config.LevelId, Config.TargetUnit, tostring(Config.SuperBoostFPS), tostring(Config.AutoQueueOnTeleport))
 
 while running do
