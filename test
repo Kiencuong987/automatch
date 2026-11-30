@@ -45,10 +45,11 @@ local Config = {
     AutoPlace = true,
     AutoUpgrade = true,
     AnchorPosition = Vector3.new(-2945.56, 94.81, -692.66),
-    PlaceRadius = 8,
+    PlaceSpacingX = 3.2,
+    PlaceSpacingZ = 3.2,
     MaxPlaceUnits = 6,
     MaxUpgrade = 0,                -- 0 = Max
-    AutoPlayDelay = 0.25,
+    AutoPlayDelay = 0.15,
 
     -- Performance (Default OFF as requested; toggle ON when needed)
     SuperBoostFPS = false,
@@ -58,7 +59,7 @@ local Config = {
     ScriptUrl = "https://raw.githubusercontent.com/Kiencuong987/automatch/main/auto_match.lua",
 
     -- Timings & keybind
-    LoopDelay = 0.25,
+    LoopDelay = 0.15,
     PodSearchTimeout = 15,
     NoticeWaitSeconds = 5.2,
     ToggleKey = Enum.KeyCode.RightShift,
@@ -713,7 +714,8 @@ if getgenv then
         OnMatchEnd = %q,
         AutoPlace = %s,
         AutoUpgrade = %s,
-        PlaceRadius = %s,
+        PlaceSpacingX = %s,
+        PlaceSpacingZ = %s,
         MaxPlaceUnits = %d,
         MaxUpgrade = %d,
         SuperBoostFPS = %s,
@@ -750,7 +752,8 @@ end
         tostring(Config.OnMatchEnd),
         tostring(Config.AutoPlace),
         tostring(Config.AutoUpgrade),
-        tostring(Config.PlaceRadius),
+        tostring(Config.PlaceSpacingX),
+        tostring(Config.PlaceSpacingZ),
         Config.MaxPlaceUnits,
         Config.MaxUpgrade,
         tostring(Config.SuperBoostFPS),
@@ -1618,6 +1621,14 @@ local function handleLobby()
 end
 
 local function isResultsVisible()
+    local dataFolder = Workspace:FindFirstChild("_DATA")
+    if dataFolder then
+        local finished = dataFolder:FindFirstChild("GameFinished")
+        if finished and finished:IsA("BoolValue") and finished.Value then
+            return true
+        end
+    end
+
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pg then return false end
     for _, gui in ipairs(pg:GetChildren()) do
@@ -1631,13 +1642,14 @@ local function isResultsVisible()
             end
         end
     end
-    local dataFolder = Workspace:FindFirstChild("_DATA")
-    if dataFolder then
-        local finished = dataFolder:FindFirstChild("GameFinished")
-        if finished and finished:IsA("BoolValue") and finished.Value then
-            return true
-        end
+
+    local replayBtn = findVisibleButton(function(_, _, texts)
+        return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai")
+    end)
+    if replayBtn then
+        return true
     end
+
     return false
 end
 
@@ -1807,6 +1819,21 @@ local function isUnitMaxedInStats(model)
     return false
 end
 
+local function parseStrictYenLabel(str)
+    if type(str) ~= "string" then return nil end
+    local trimmed = string.match(str, "^%s*(.-)%s*$") or ""
+    if trimmed == "" then return nil end
+    -- Ignore "+68", "-400", "Lvl 1", "1/100"
+    if string.find(trimmed, "^[%+%-]") or string.find(trimmed, "/", 1, true) or string.find(trimmed, "%a") then
+        return nil
+    end
+    local cleaned = string.gsub(trimmed, "[¥$,%s]", "")
+    if string.match(cleaned, "^%d+$") then
+        return tonumber(cleaned)
+    end
+    return nil
+end
+
 local function parseYenText(str)
     if type(str) ~= "string" then return nil end
     local cleaned = string.gsub(str, "[,%s]", "")
@@ -1831,9 +1858,9 @@ local function getPlayerYen()
         end
     end
 
-    -- Fallback: read Yen ("¥") directly from HUD TextLabel
+    -- Fallback: read Yen directly from HUD TextLabel (even when "¥" is a separate label/icon)
     if cachedYenLabel and cachedYenLabel.Parent and isGuiVisible(cachedYenLabel) then
-        local parsed = parseYenText(cachedYenLabel.Text)
+        local parsed = parseStrictYenLabel(cachedYenLabel.Text)
         if parsed then return parsed end
     end
 
@@ -1842,21 +1869,42 @@ local function getPlayerYen()
         local spawnGui = pg:FindFirstChild("spawn_units") or pg
         for _, d in ipairs(spawnGui:GetDescendants()) do
             if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
+                local lname = string.lower(d.Name)
+                local pname = d.Parent and string.lower(d.Parent.Name) or ""
+                local isMoneyNamed = string.find(lname, "money", 1, true)
+                    or string.find(lname, "yen", 1, true)
+                    or string.find(lname, "cash", 1, true)
+                    or string.find(lname, "resource", 1, true)
+                    or string.find(pname, "money", 1, true)
+                    or string.find(pname, "yen", 1, true)
+                    or string.find(pname, "resource", 1, true)
+
                 local txt = d.Text or ""
-                if string.find(txt, "¥", 1, true) and not string.find(txt, "/", 1, true) then
-                    local lname = string.lower(d.Name)
-                    if string.find(lname, "money", 1, true) or string.find(lname, "yen", 1, true) or string.find(lname, "cash", 1, true) or string.find(lname, "resource", 1, true) or string.match(txt, "^%s*[¥%d,%s]+%s*[¥]?%s*$") then
-                        local val = parseYenText(txt)
-                        if val then
-                            cachedYenLabel = d
-                            return val
-                        end
+                if isMoneyNamed or string.find(txt, "¥", 1, true) then
+                    local val = parseStrictYenLabel(txt)
+                    if val then
+                        cachedYenLabel = d
+                        return val
                     end
                 end
             end
         end
     end
     return nil
+end
+
+local function hasNotEnoughMoneyToast()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
+            local t = normalizeText(d.Text)
+            if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function getUnitUpgradeCost(model)
@@ -1890,27 +1938,25 @@ end
 
 local function buildMatchPlacementSpots()
     local anchor = Config.AnchorPosition
-    local r1 = math.max(3, Config.PlaceRadius * 0.5)
-    local r2 = math.max(5, Config.PlaceRadius)
+    local sx = Config.PlaceSpacingX or 3.2
+    local sz = Config.PlaceSpacingZ or 3.2
+    local halfZ = sz * 0.5
 
+    -- Tight 2x3 rectangle centered on AnchorPosition, with compact extra rows if any cell is blocked
     local offsets = {
-        Vector3.new(0, 0, 0),
-        Vector3.new(r1, 0, 0),
-        Vector3.new(-r1, 0, 0),
-        Vector3.new(0, 0, r1),
-        Vector3.new(0, 0, -r1),
-        Vector3.new(r1, 0, r1),
-        Vector3.new(-r1, 0, r1),
-        Vector3.new(r1, 0, -r1),
-        Vector3.new(-r1, 0, -r1),
-        Vector3.new(r2, 0, 0),
-        Vector3.new(-r2, 0, 0),
-        Vector3.new(0, 0, r2),
-        Vector3.new(0, 0, -r2),
-        Vector3.new(r2, 0, r1),
-        Vector3.new(-r2, 0, r1),
-        Vector3.new(r2, 0, -r1),
-        Vector3.new(-r2, 0, -r1),
+        Vector3.new(-sx, 0, -halfZ),
+        Vector3.new(0,   0, -halfZ),
+        Vector3.new(sx,  0, -halfZ),
+        Vector3.new(-sx, 0, halfZ),
+        Vector3.new(0,   0, halfZ),
+        Vector3.new(sx,  0, halfZ),
+        -- Fallback compact rows
+        Vector3.new(-sx, 0, -halfZ - sz),
+        Vector3.new(0,   0, -halfZ - sz),
+        Vector3.new(sx,  0, -halfZ - sz),
+        Vector3.new(-sx, 0, halfZ + sz),
+        Vector3.new(0,   0, halfZ + sz),
+        Vector3.new(sx,  0, halfZ + sz),
     }
 
     local exclude = {}
@@ -2034,7 +2080,7 @@ local function tryPlaceAroundAnchor(ownedCount)
     end
 
     local yen = getPlayerYen()
-    if yen and yen < 250 then
+    if yen and yen < 300 then
         return false
     end
 
@@ -2044,13 +2090,24 @@ local function tryPlaceAroundAnchor(ownedCount)
 
     local unitIds = collectUnitCandidates()
     local totalSpots = #cachedMatchSpots
-    local maxSpotsPerTick = cachedWorkingUnitId and math.min(totalSpots, 6) or math.min(totalSpots, 3)
     local isRemoteFn = spawnRemote:IsA("RemoteFunction")
+    local placedAny = false
+    local currentOwned = ownedCount
+    local attempts = 0
+    local maxAttempts = totalSpots
 
-    for _ = 1, maxSpotsPerTick do
-        if not isActive() then return false end
+    while isActive() and currentOwned < Config.MaxPlaceUnits and attempts < maxAttempts do
+        local curYen = getPlayerYen()
+        if curYen and curYen < 300 then
+            break
+        end
+
+        attempts = attempts + 1
         local cf = cachedMatchSpots[spotCursor]
         spotCursor = (spotCursor % totalSpots) + 1
+
+        local placedHere = false
+        local stopForMoney = false
 
         for _, uid in ipairs(unitIds) do
             local ok, res = invokeOrFire(spawnRemote, uid, cf)
@@ -2059,11 +2116,14 @@ local function tryPlaceAroundAnchor(ownedCount)
                     task.wait(0.05)
                 end
                 local afterCount = #getOwnedUnitModels()
-                if afterCount > ownedCount then
+                if afterCount > currentOwned then
                     cachedWorkingUnitId = uid
+                    currentOwned = afterCount
+                    placedAny = true
+                    placedHere = true
                     setStatus(string.format("Placed unit (%d/%d)", afterCount, Config.MaxPlaceUnits))
                     log("Auto Place: placed %s at (%.1f, %.1f, %.1f) [%d/%d]", tostring(uid), cf.X, cf.Y, cf.Z, afterCount, Config.MaxPlaceUnits)
-                    return true
+                    break
                 end
             elseif type(res) == "string" then
                 local low = string.lower(res)
@@ -2071,17 +2131,38 @@ local function tryPlaceAroundAnchor(ownedCount)
                     or string.find(low, "yen", 1, true)
                     or string.find(low, "cash", 1, true)
                     or string.find(low, "afford", 1, true) then
-                    return false
+                    stopForMoney = true
+                    break
                 end
             end
         end
+
+        if stopForMoney then
+            break
+        end
+        if placedHere then
+            task.wait(0.05)
+        elseif not cachedWorkingUnitId and attempts >= 3 then
+            break
+        end
     end
 
-    return false
+    return placedAny
 end
+
+local globalUpgradePauseUntil = 0
 
 local function tryUpgradeOwnedUnits(owned)
     if not Config.AutoUpgrade or #owned == 0 then
+        return false
+    end
+
+    local now = os.clock()
+    if now < globalUpgradePauseUntil then
+        return false
+    end
+    if hasNotEnoughMoneyToast() then
+        globalUpgradePauseUntil = now + 1.5
         return false
     end
 
@@ -2090,9 +2171,8 @@ local function tryUpgradeOwnedUnits(owned)
         return false
     end
 
-    local now = os.clock()
     local yen = getPlayerYen()
-    if yen and yen < 200 then
+    if yen and yen < 400 then
         return false
     end
 
@@ -2102,8 +2182,8 @@ local function tryUpgradeOwnedUnits(owned)
         local lvl = getUnitUpgradeLevel(model)
         local atConfigCap = (Config.MaxUpgrade > 0) and (lvl >= Config.MaxUpgrade)
         local retryAt = unitRetryAfter[model] or 0
-        local failedYen = failedUpgradeYen[model]
-        local stillShortOnYen = (yen and failedYen and yen <= failedYen)
+        local minReq = failedUpgradeYen[model]
+        local stillShortOnYen = (yen and minReq and yen < minReq)
         if not atConfigCap and not maxedUnits[model] and not isUnitMaxedInStats(model)
             and now >= retryAt and not stillShortOnYen then
             table.insert(candidates, { model = model, level = lvl })
@@ -2122,10 +2202,12 @@ local function tryUpgradeOwnedUnits(owned)
     for _, entry in ipairs(candidates) do
         local model = entry.model
         local cost = getUnitUpgradeCost(model)
+        local estMinCost = 400 + (entry.level * 200)
+        local minNeeded = cost or math.max(estMinCost, failedUpgradeYen[model] or 0)
 
-        -- Strict Yen check before upgrading
-        if cost and yen and yen < cost then
-            -- Wait until player has enough Yen for this unit
+        -- Strict Yen check before upgrading (never call upgrade if yen < minNeeded)
+        if yen and yen < minNeeded then
+            -- Skip until player has enough Yen
         else
             local ok, res = invokeOrFire(upgradeRemote, model)
             if ok then
@@ -2144,11 +2226,15 @@ local function tryUpgradeOwnedUnits(owned)
                 elseif isUnitMaxedInStats(model) then
                     maxedUnits[model] = true
                 else
-                    -- Insufficient Yen or cooldown: avoid spamming until Yen increases
+                    -- Failed due to insufficient Yen or toast: raise required threshold so it won't spam
                     if yen then
-                        failedUpgradeYen[model] = yen
+                        failedUpgradeYen[model] = math.max(failedUpgradeYen[model] or 0, yen + 150)
                     end
-                    unitRetryAfter[model] = now + 1.2
+                    unitRetryAfter[model] = now + 2.5
+                    if hasNotEnoughMoneyToast() then
+                        globalUpgradePauseUntil = now + 2.0
+                        return false
+                    end
                 end
             end
         end
@@ -2191,6 +2277,7 @@ local function handleMatch()
     local lastFpsSweep = 0
     cachedMatchSpots = buildMatchPlacementSpots()
     spotCursor = 1
+    globalUpgradePauseUntil = 0
     table.clear(maxedUnits)
     table.clear(failedUpgradeYen)
     table.clear(unitRetryAfter)
@@ -2241,20 +2328,19 @@ local function handleMatch()
         if isResultsVisible() then
             setStatus("Match ended: " .. Config.OnMatchEnd)
             log("Match finished — action: %s", Config.OnMatchEnd)
-            task.wait(1.0)
+            task.wait(0.15)
             if not isActive() then break end
 
             if Config.OnMatchEnd == "Replay" then
                 queueScriptForTeleport("Replay")
                 local replayRemote = getEndpoint(Config.Remotes.Replay)
-                local triggered = false
                 if replayRemote then
-                    local ok = invokeOrFire(replayRemote)
-                    if ok then triggered = true end
+                    invokeOrFire(replayRemote)
+                    task.wait(0.2)
                 else
-                    log("Replay remote missing; trying UI Replay button")
+                    log("Replay remote missing; clicking UI Replay button")
                 end
-                if not triggered then
+                if isResultsVisible() then
                     local replayBtn = findVisibleButton(function(_, _, texts)
                         return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai")
                     end)
@@ -2267,16 +2353,17 @@ local function handleMatch()
                 cachedMatchSpots = nil
                 spotCursor = 1
                 lastAutoPlayAttempt = 0
+                globalUpgradePauseUntil = 0
                 table.clear(maxedUnits)
                 table.clear(failedUpgradeYen)
                 table.clear(unitRetryAfter)
 
-                local clearDeadline = os.clock() + 12.0
+                local clearDeadline = os.clock() + 10.0
                 while isActive() and not isInLobby() and os.clock() < clearDeadline do
                     if not isResultsVisible() then
                         break
                     end
-                    task.wait(0.5)
+                    task.wait(0.25)
                 end
 
                 if isActive() and not isInLobby() then
