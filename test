@@ -338,6 +338,32 @@ local function ensureSafetyFloor()
     end
 end
 
+local function isOwnedUnitModel(model)
+    if not model or not model:IsA("Model") then return false end
+    local owner = model:FindFirstChild("Owner")
+    if owner and owner:IsA("ObjectValue") and owner.Value == LocalPlayer then
+        return true
+    end
+    if owner and owner:IsA("StringValue") and owner.Value == LocalPlayer.Name then
+        return true
+    end
+    local stats = model:FindFirstChild("_stats")
+    if stats then
+        local pVal = stats:FindFirstChild("player") or stats:FindFirstChild("Player") or stats:FindFirstChild("owner")
+        if pVal and pVal:IsA("ObjectValue") and pVal.Value == LocalPlayer then
+            return true
+        end
+        if pVal and pVal:IsA("StringValue") and pVal.Value == LocalPlayer.Name then
+            return true
+        end
+    end
+    local attrOwner = model:GetAttribute("Owner") or model:GetAttribute("Player")
+    if attrOwner == LocalPlayer.Name or attrOwner == LocalPlayer.UserId then
+        return true
+    end
+    return false
+end
+
 local function isProtectedObject(inst)
     if not inst then return true end
     if inst == fpsFloorPart or inst == Workspace or inst == Lighting then return true end
@@ -357,6 +383,25 @@ local function isProtectedObject(inst)
         local ch = plr.Character
         if ch and (inst == ch or inst:IsDescendantOf(ch)) then
             return true
+        end
+    end
+
+    -- Protect placed player units in _UNITS / Units (keep Model, _stats, Owner, parts intact)
+    for _, folderName in ipairs({ "_UNITS", "Units" }) do
+        local unitsFolder = Workspace:FindFirstChild(folderName)
+        if unitsFolder then
+            if inst == unitsFolder then
+                return true
+            end
+            if inst:IsDescendantOf(unitsFolder) then
+                local cur = inst
+                while cur and cur ~= unitsFolder do
+                    if cur:IsA("Model") and (isOwnedUnitModel(cur) or cur:FindFirstChild("_stats") ~= nil) then
+                        return true
+                    end
+                    cur = cur.Parent
+                end
+            end
         end
     end
 
@@ -478,9 +523,13 @@ local function optimizeObjectForFPS(inst)
                 return
             end
             local owner = inst:FindFirstChild("Owner")
+            if isOwnedUnitModel(inst) or inst:FindFirstChild("_stats") then
+                return
+            end
             local hasNpc = inst:FindFirstChildOfClass("Humanoid") or inst:FindFirstChildOfClass("AnimationController")
             local isPlayerOwned = owner and owner.Value == LocalPlayer
             if not isPlayerOwned and (hasNpc or inst.Parent == Workspace) then
+            if hasNpc or inst.Parent == Workspace then
                 pcall(function() inst:Destroy() end)
                 return
             end
@@ -562,6 +611,12 @@ local function setSuperBoostFPS(enabled)
             table.insert(fpsConnections, Workspace.DescendantAdded:Connect(function(inst)
                 if Config.SuperBoostFPS then
                     task.defer(optimizeObjectForFPS, inst)
+                    if inst:IsA("Model") then
+                        -- Give _stats / Owner a brief moment to replicate before deciding
+                        task.delay(0.25, optimizeObjectForFPS, inst)
+                    else
+                        task.defer(optimizeObjectForFPS, inst)
+                    end
                 end
             end))
             table.insert(fpsConnections, Lighting.DescendantAdded:Connect(function(inst)
@@ -2142,8 +2197,35 @@ local function collectUnitCandidates()
     return list
 end
 
+local globalPlacePauseUntil = 0
+
+local function hasPlacementCapToast()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
+            local t = normalizeText(d.Text)
+            if string.find(t, "cannot place more", 1, true)
+                or string.find(t, "max units", 1, true)
+                or string.find(t, "không thể đặt thêm", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function tryPlaceAroundAnchor(ownedCount)
     if not Config.AutoPlace or ownedCount >= Config.MaxPlaceUnits then
+        return false
+    end
+
+    local now = os.clock()
+    if now < globalPlacePauseUntil then
+        return false
+    end
+    if hasPlacementCapToast() then
+        globalPlacePauseUntil = now + 2.5
         return false
     end
 
@@ -2181,6 +2263,7 @@ local function tryPlaceAroundAnchor(ownedCount)
 
         local placedHere = false
         local stopForMoney = false
+        local stopLoop = false
 
         for _, uid in ipairs(unitIds) do
             local ok, res = invokeOrFire(spawnRemote, uid, cf)
@@ -2201,16 +2284,28 @@ local function tryPlaceAroundAnchor(ownedCount)
             elseif type(res) == "string" then
                 local low = string.lower(res)
                 if string.find(low, "money", 1, true)
+                if string.find(low, "cannot place more", 1, true)
+                    or string.find(low, "more than", 1, true)
+                    or string.find(low, "limit", 1, true) then
+                    globalPlacePauseUntil = os.clock() + 3.0
+                    stopLoop = true
+                    break
+                elseif string.find(low, "money", 1, true)
                     or string.find(low, "yen", 1, true)
                     or string.find(low, "cash", 1, true)
                     or string.find(low, "afford", 1, true) then
                     stopForMoney = true
+                    stopLoop = true
                     break
                 end
             end
         end
 
         if stopForMoney then
+        if stopLoop or hasPlacementCapToast() then
+            if hasPlacementCapToast() then
+                globalPlacePauseUntil = os.clock() + 2.5
+            end
             break
         end
         if placedHere then
@@ -2350,6 +2445,7 @@ local function handleMatch()
     local lastFpsSweep = 0
     cachedMatchSpots = buildMatchPlacementSpots()
     spotCursor = 1
+    globalPlacePauseUntil = 0
     globalUpgradePauseUntil = 0
     table.clear(maxedUnits)
     table.clear(failedUpgradeYen)
@@ -2461,6 +2557,7 @@ local function handleMatch()
                 cachedMatchSpots = nil
                 spotCursor = 1
                 lastAutoPlayAttempt = 0
+                globalPlacePauseUntil = 0
                 globalUpgradePauseUntil = 0
                 table.clear(maxedUnits)
                 table.clear(failedUpgradeYen)
