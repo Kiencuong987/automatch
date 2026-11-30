@@ -1584,43 +1584,105 @@ local function tryUpgradeUnits(owned)
     return false
 end
 
-local function trySkipWave()
-    if not Config.AutoSkipWave then return end
-    local now = os.clock()
-    if (now - lastSkipAttempt) < 0.6 then return end
-    lastSkipAttempt = now
+local cachedSkipRemotes = nil
+local cachedSkipBtn = nil
+local lastSkipRemoteAttempt = 0
 
+local function getSkipRemotes()
+    if cachedSkipRemotes and #cachedSkipRemotes > 0 then
+        local valid = true
+        for _, r in ipairs(cachedSkipRemotes) do
+            if not r.Parent then valid = false; break end
+        end
+        if valid then return cachedSkipRemotes end
+    end
+    local out, seen = {}, {}
     for _, name in ipairs(Config.Remotes.SkipWaveCandidates) do
         local r = getEndpoint(name)
-        if r then invokeOrFire(r) end
+        if r and not seen[r] then seen[r] = true; table.insert(out, r) end
     end
-
-    local btn = findVisibleButton(function(b, texts)
-        if hasExactText(texts, "skip", "skip wave", "bỏ qua", "bo qua", "bỏ qua đợt", "chuyển đợt") then
-            return true
-        end
-        for _, t in ipairs(texts) do
-            if string.find(t, "^skip%s") or string.find(t, "^bỏ qua%s") or string.find(t, "skip wave", 1, true) or string.find(t, "bỏ qua đợt", 1, true) then
-                return true
-            end
-            if t == "yes" or t == "có" or t == "co" or string.match(t, "^yes[%s%(%[]") or string.match(t, "^có[%s%(%[]") then
-                local anc = b.Parent
-                while anc and anc:IsA("GuiObject") do
-                    for _, d in ipairs(anc:GetDescendants()) do
-                        if d:IsA("TextLabel") and d.Visible then
-                            local lt = normalizeText(d.Text)
-                            if string.find(lt, "skip", 1, true) or string.find(lt, "bỏ qua", 1, true) or string.find(lt, "đợt", 1, true) then
-                                return true
-                            end
-                        end
-                    end
-                    anc = anc.Parent
+    local root = ReplicatedStorage:FindFirstChild(Config.Remotes.EndpointsRoot)
+    local c2s = root and root:FindFirstChild(Config.Remotes.ClientToServer)
+    if c2s then
+        for _, ch in ipairs(c2s:GetChildren()) do
+            if (ch:IsA("RemoteEvent") or ch:IsA("RemoteFunction")) and not seen[ch] then
+                if string.find(string.lower(ch.Name), "skip", 1, true) then
+                    seen[ch] = true
+                    table.insert(out, ch)
                 end
             end
         end
-        return false
-    end)
-    if btn then clickGuiButton(btn) end
+    end
+    cachedSkipRemotes = out
+    return out
+end
+
+local function isSkipButton(b, texts)
+    if hasExactText(texts, "skip", "skip wave", "bỏ qua", "bo qua", "bỏ qua đợt", "chuyển đợt") then
+        return true
+    end
+    for _, t in ipairs(texts) do
+        if string.find(t, "^skip%s") or string.find(t, "^bỏ qua%s") or string.find(t, "^bo qua%s")
+            or string.find(t, "skip wave", 1, true) or string.find(t, "bỏ qua đợt", 1, true)
+            or string.find(t, "chuyển đợt", 1, true) then
+            return true
+        end
+        if t == "yes" or t == "có" or t == "co"
+            or string.match(t, "^yes[%s%(%[]") or string.match(t, "^có[%s%(%[]") or string.match(t, "^co[%s%(%[]") then
+            local anc = b.Parent
+            while anc and anc:IsA("GuiObject") do
+                for _, d in ipairs(anc:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Visible then
+                        local lt = normalizeText(d.Text)
+                        if string.find(lt, "skip", 1, true) or string.find(lt, "bỏ qua", 1, true)
+                            or string.find(lt, "chuyển đợt", 1, true) or string.find(lt, "đợt", 1, true)
+                            or string.find(lt, "wave", 1, true) then
+                            return true
+                        end
+                    end
+                end
+                anc = anc.Parent
+            end
+        end
+    end
+    return false
+end
+
+local function trySkipWave()
+    if not Config.AutoSkipWave then return end
+    local df = Workspace:FindFirstChild("_DATA")
+    local fin = df and df:FindFirstChild("GameFinished")
+    if fin and fin:IsA("BoolValue") and fin.Value then return end
+
+    local now = os.clock()
+    if (now - lastSkipAttempt) < 0.12 then return end
+    lastSkipAttempt = now
+
+    if cachedSkipBtn and cachedSkipBtn.Parent and isGuiVisible(cachedSkipBtn) then
+        local texts = getButtonTexts(cachedSkipBtn)
+        if isSkipButton(cachedSkipBtn, texts) then
+            clickGuiButton(cachedSkipBtn)
+        else
+            cachedSkipBtn = nil
+        end
+    else
+        cachedSkipBtn = nil
+    end
+
+    if not cachedSkipBtn then
+        local btn = findVisibleButton(isSkipButton)
+        if btn then
+            cachedSkipBtn = btn
+            clickGuiButton(btn)
+        end
+    end
+
+    if (now - lastSkipRemoteAttempt) >= 0.3 then
+        lastSkipRemoteAttempt = now
+        for _, r in ipairs(getSkipRemotes()) do
+            task.spawn(invokeOrFire, r)
+        end
+    end
 end
 
 local function findClickAnywhereLabel()
@@ -1707,14 +1769,25 @@ local function handleMatch()
     setStatus("In match: running")
     log("In match — ready.")
     local voted = false
+    local inMatchActive = true
     local lastFpsSweep = 0
     cachedMatchSpots = buildRectSpots()
+    cachedSkipRemotes, cachedSkipBtn = nil, nil
     table.clear(blockedSpots)
     lastAutoPlayAttempt = 0
     globalPlacePauseUntil, globalUpgradePauseUntil = 0, 0
     table.clear(maxedUnits)
     table.clear(failedUpgradeYen)
     table.clear(unitRetryAfter)
+
+    task.spawn(function()
+        while inMatchActive and isActive() and not isInLobby() do
+            if Config.AutoSkipWave then
+                pcall(trySkipWave)
+            end
+            task.wait(0.12)
+        end
+    end)
 
     if Config.SuperBoostFPS then
         sweepWorkspaceForFPS()
@@ -1825,6 +1898,7 @@ local function handleMatch()
 
         task.wait(Config.LoopDelay)
     end
+    inMatchActive = false
 end
 
 log("Booting UI...")
