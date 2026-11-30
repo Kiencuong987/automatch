@@ -67,8 +67,8 @@ local Config = {
     MaxUpgrade = 0,                -- 0 = Max
     AutoPlayDelay = 0.35,
 
-    -- FPS Boost (default OFF)
-    SuperBoostFPS = false,
+    -- FPS Boost (default ON)
+    SuperBoostFPS = true,
     FpsCap = 0,                    -- 0 = Off, 60, 30, 15
 
     -- Cross-server persistence
