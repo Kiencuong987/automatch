@@ -131,7 +131,11 @@ local function trackConn(conn)
 end
 
 local function log(msg, ...)
-    print(string.format("[AA-AutoMatch] " .. msg, ...))
+    local line = string.format("[AA-AutoMatch] " .. msg, ...)
+    print(line)
+    if rconsoleprint then
+        pcall(rconsoleprint, line .. "\n")
+    end
 end
 
 local function setStatus(text)
@@ -1932,22 +1936,22 @@ local function getPlayerYen()
         for _, name in ipairs({ "resource", "Resource", "yen", "Yen", "Cash", "Money", "Gold" }) do
             local v = stats:FindFirstChild(name)
             if v and (v:IsA("IntValue") or v:IsA("NumberValue")) then
-                return v.Value
+                return v.Value, "stats"
             end
         end
     end
     for _, attrName in ipairs({ "resource", "Resource", "Yen", "Cash", "Money" }) do
         local val = LocalPlayer:GetAttribute(attrName)
         if type(val) == "number" then
-            return val
+            return val, "stats"
         end
     end
 
-    -- Fallback: read Yen directly from HUD TextLabel
+    -- Fallback: scan ALL of PlayerGui for a visible "¥" HUD label outside GuiButtons
     if cachedYenLabel and cachedYenLabel.Parent and isGuiVisible(cachedYenLabel) then
         local parsed = parseStrictYenLabel(cachedYenLabel.Text)
         if parsed and parsed >= 300 then
-            return parsed
+            return parsed, "gui"
         end
     end
 
@@ -1955,13 +1959,10 @@ local function getPlayerYen()
     if pg then
         local bestVal = nil
         local bestLabel = nil
-        local spawnGui = pg:FindFirstChild("spawn_units") or pg
-        for _, d in ipairs(spawnGui:GetDescendants()) do
-            if d:IsA("TextLabel") and isGuiVisible(d) and not d:FindFirstAncestorWhichIsA("GuiButton") then
-                local lname = string.lower(d.Name)
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("TextLabel") and isGuiVisible(d) and d ~= screenGui and not d:FindFirstAncestorWhichIsA("GuiButton") then
                 local txt = d.Text or ""
-                if string.find(txt, "¥", 1, true)
-                    or lname == "money" or lname == "yen" or lname == "cash" or lname == "resource" then
+                if string.find(txt, "¥", 1, true) then
                     local val = parseStrictYenLabel(txt)
                     if val and (bestVal == nil or val > bestVal) then
                         bestVal = val
@@ -1972,10 +1973,10 @@ local function getPlayerYen()
         end
         if bestVal ~= nil then
             cachedYenLabel = bestLabel
-            return bestVal
+            return bestVal, "gui"
         end
     end
-    return nil
+    return nil, "none"
 end
 
 local function hasNotEnoughMoneyToast()
@@ -2190,6 +2191,7 @@ end
 
 local globalPlacePauseUntil = 0
 local lastPlaceDiagLog = 0
+local lastPlaceNotify = 0
 
 local function hasPlacementCapToast()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -2220,11 +2222,17 @@ local function tryPlaceAroundAnchor(ownedCount)
     local spawnRemote = getFirstEndpoint(Config.Remotes.SpawnUnitCandidates)
     if not spawnRemote then
         setStatus("Place error: spawn remote missing")
+        if (now - lastPlaceNotify) >= 12 then
+            lastPlaceNotify = now
+            pcall(function()
+                game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Auto Place", Text = "Khong tim thay spawn_unit remote", Duration = 5 })
+            end)
+        end
         return false
     end
 
-    local yen = getPlayerYen()
-    if yen and yen < 300 then
+    local yen, yenSrc = getPlayerYen()
+    if yenSrc == "stats" and yen and yen < 300 then
         return false
     end
 
@@ -2247,8 +2255,8 @@ local function tryPlaceAroundAnchor(ownedCount)
     local lastPlaceErr = nil
 
     while isActive() and currentOwned < Config.MaxPlaceUnits and attempts < maxAttempts do
-        local curYen = getPlayerYen()
-        if curYen and curYen < 300 then
+        local curYen, curSrc = getPlayerYen()
+        if curSrc == "stats" and curYen and curYen < 300 then
             break
         end
 
@@ -2320,11 +2328,17 @@ local function tryPlaceAroundAnchor(ownedCount)
         end
     end
 
-    if not placedAny and currentOwned == 0 and (os.clock() - lastPlaceDiagLog) >= 3.0 then
+    if not placedAny and currentOwned == 0 and (os.clock() - lastPlaceDiagLog) >= 4.0 then
         lastPlaceDiagLog = os.clock()
-        local msg = string.format("Place failed (yen=%s, ids=%d, err=%s)", tostring(yen), #unitIds, tostring(lastPlaceErr))
+        local msg = string.format("Place failed (yen=%s/%s, ids=%d, err=%s)", tostring(yen), tostring(yenSrc), #unitIds, tostring(lastPlaceErr))
         setStatus(msg)
         log(msg)
+        if (os.clock() - lastPlaceNotify) >= 12.0 then
+            lastPlaceNotify = os.clock()
+            pcall(function()
+                game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Auto Place Debug", Text = msg, Duration = 6 })
+            end)
+        end
     end
 
     return placedAny
