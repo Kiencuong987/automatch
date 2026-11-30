@@ -76,6 +76,7 @@ local Config = {
         SpawnUnitCandidates = { "spawn_unit", "place_unit", "request_spawn_unit" },
         UpgradeUnitCandidates = { "upgrade_unit_ingame", "upgrade_unit", "request_upgrade_unit" },
         Replay = "request_replay",
+        ReplayCandidates = { "request_replay", "replay", "replay_level", "vote_replay" },
         ReturnLobby = "teleport_back_to_lobby",
     },
 }
@@ -1634,7 +1635,11 @@ local function isResultsVisible()
     for _, gui in ipairs(pg:GetChildren()) do
         if gui:IsA("ScreenGui") and gui.Enabled and gui ~= screenGui then
             local lname = string.lower(gui.Name)
-            if string.find(lname, "result") or string.find(lname, "victory") or string.find(lname, "end") then
+            if string.find(lname, "result")
+                or string.find(lname, "victory")
+                or string.find(lname, "defeat")
+                or string.find(lname, "reward")
+                or string.find(lname, "end") then
                 local holder = gui:FindFirstChildWhichIsA("Frame", true)
                 if holder and holder.Visible then
                     return true
@@ -1643,10 +1648,14 @@ local function isResultsVisible()
         end
     end
 
-    local replayBtn = findVisibleButton(function(_, _, texts)
-        return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai")
+    local endBtn = findVisibleButton(function(_, _, texts)
+        return buttonMatchesExact(
+            texts,
+            "tiếp theo", "tiep theo", "next",
+            "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep"
+        )
     end)
-    if replayBtn then
+    if endBtn then
         return true
     end
 
@@ -2331,22 +2340,51 @@ local function handleMatch()
             task.wait(0.15)
             if not isActive() then break end
 
+            -- Step A: Click through "Tiếp theo" / "Next" summary pages first
+            if Config.OnMatchEnd == "Replay" or Config.OnMatchEnd == "Lobby" then
+                local nextDeadline = os.clock() + 4.5
+                while isActive() and not isInLobby() and os.clock() < nextDeadline do
+                    local actionReady = findVisibleButton(function(_, _, texts)
+                        return buttonMatchesExact(
+                            texts,
+                            "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep",
+                            "lobby", "return", "về sảnh", "ve sanh", "return to lobby"
+                        )
+                    end)
+                    if actionReady then
+                        break
+                    end
+
+                    local nextBtn = findVisibleButton(function(_, _, texts)
+                        return buttonMatchesExact(texts, "tiếp theo", "tiep theo", "next")
+                    end)
+                    if nextBtn then
+                        setStatus("Results: clicking 'Tiếp theo'...")
+                        clickGuiButton(nextBtn)
+                        task.wait(0.35)
+                    else
+                        break
+                    end
+                end
+            end
+
+            if not isActive() then break end
+
             if Config.OnMatchEnd == "Replay" then
                 queueScriptForTeleport("Replay")
-                local replayRemote = getEndpoint(Config.Remotes.Replay)
-                if replayRemote then
-                    invokeOrFire(replayRemote)
-                    task.wait(0.2)
-                else
-                    log("Replay remote missing; clicking UI Replay button")
-                end
-                if isResultsVisible() then
-                    local replayBtn = findVisibleButton(function(_, _, texts)
-                        return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai")
-                    end)
-                    if replayBtn then
-                        clickGuiButton(replayBtn)
+                for _, rName in ipairs(Config.Remotes.ReplayCandidates) do
+                    local r = getEndpoint(rName)
+                    if r then
+                        invokeOrFire(r)
                     end
+                end
+
+                local replayBtn = findVisibleButton(function(_, _, texts)
+                    return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep")
+                end)
+                if replayBtn then
+                    setStatus("Clicking 'Chơi lại' / 'Replay'...")
+                    clickGuiButton(replayBtn)
                 end
 
                 voted = false
@@ -2363,7 +2401,20 @@ local function handleMatch()
                     if not isResultsVisible() then
                         break
                     end
-                    task.wait(0.25)
+                    local stillNext = findVisibleButton(function(_, _, texts)
+                        return buttonMatchesExact(texts, "tiếp theo", "tiep theo", "next")
+                    end)
+                    if stillNext then
+                        clickGuiButton(stillNext)
+                    else
+                        local stillReplay = findVisibleButton(function(_, _, texts)
+                            return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep")
+                        end)
+                        if stillReplay then
+                            clickGuiButton(stillReplay)
+                        end
+                    end
+                    task.wait(0.45)
                 end
 
                 if isActive() and not isInLobby() then
@@ -2375,13 +2426,12 @@ local function handleMatch()
                 local lobbyRemote = getEndpoint(Config.Remotes.ReturnLobby)
                 if lobbyRemote then
                     invokeOrFire(lobbyRemote)
-                else
-                    local lobbyBtn = findVisibleButton(function(_, _, texts)
-                        return buttonMatchesExact(texts, "lobby", "return", "về sảnh", "ve sanh", "return to lobby")
-                    end)
-                    if lobbyBtn then
-                        clickGuiButton(lobbyBtn)
-                    end
+                end
+                local lobbyBtn = findVisibleButton(function(_, _, texts)
+                    return buttonMatchesExact(texts, "lobby", "return", "về sảnh", "ve sanh", "return to lobby")
+                end)
+                if lobbyBtn then
+                    clickGuiButton(lobbyBtn)
                 end
                 task.wait(5.0)
             elseif Config.OnMatchEnd == "Stop" then
