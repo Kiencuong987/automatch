@@ -5,21 +5,37 @@ if getgenv and getgenv()._AA_AutoMatchStop then
     pcall(getgenv()._AA_AutoMatchStop)
 end
 
+local function safeGetService(name)
+    local ok, svc = pcall(function()
+        return game:GetService(name)
+    end)
+    return ok and svc or nil
+end
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local VirtualUser = game:GetService("VirtualUser")
-local GuiService = game:GetService("GuiService")
+local VirtualInputManager = safeGetService("VirtualInputManager")
+local VirtualUser = safeGetService("VirtualUser")
+local GuiService = safeGetService("GuiService")
+local StarterGui = safeGetService("StarterGui")
 local Lighting = game:GetService("Lighting")
-local CoreGui = game:GetService("CoreGui")
+local CoreGui = safeGetService("CoreGui")
 local Workspace = game:GetService("Workspace")
 
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
 
-local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    local waited = 0
+    while not Players.LocalPlayer and waited < 15 do
+        task.wait(0.1)
+        waited = waited + 0.1
+    end
+    LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+end
 
 local Config = {
     Enabled = true,
@@ -42,6 +58,7 @@ local Config = {
 
     -- Auto Play (2x3 rectangle around AnchorPosition)
     AutoPlace = true,
+    PlaceMode = "Hybrid",          -- "Hybrid" | "Screen Click" | "Remote"
     AutoUpgrade = true,
     AnchorPosition = Vector3.new(-2945.56, 94.81, -692.66),
     PlaceSpacingX = 3.2,
@@ -94,6 +111,7 @@ end
 local LOBBY_GROUPS = { "Story", "Infinite", "Raid", "Challenge" }
 local DIFFICULTIES = { "Normal", "Hard" }
 local END_ACTIONS = { "Replay", "Lobby", "Stop" }
+local PLACE_MODES = { "Hybrid", "Screen Click", "Remote" }
 local MAX_PLACE_OPTIONS = { 1, 2, 3, 4, 5, 6, 8 }
 local MAX_UPGRADE_OPTIONS = { 3, 5, 8, 10, 0 }
 
@@ -112,6 +130,7 @@ local savedLighting = nil
 
 local cachedMatchSpots = nil
 local cachedWorkingUnitId = nil
+local capturedSpawnCall = nil
 local cachedGcIds = nil
 local cachedYenLabel = nil
 local spotCursor = 1
@@ -593,13 +612,13 @@ if getgenv then
         Enabled = %s, AutoDismissPopups = %s, AutoEquipUnit = %s,
         TargetUnit = %q, LobbyGroup = %q, LevelId = %q, Difficulty = %q,
         FriendsOnly = %s, IsInfinite = %s, AutoVoteStart = %s, AutoSkipWave = %s,
-        OnMatchEnd = %q, AutoPlace = %s, AutoUpgrade = %s,
+        OnMatchEnd = %q, AutoPlace = %s, PlaceMode = %q, AutoUpgrade = %s,
         PlaceSpacingX = %s, PlaceSpacingZ = %s, MaxPlaceUnits = %d, MaxUpgrade = %d,
         SuperBoostFPS = %s, AutoQueueOnTeleport = %s,
         AnchorX = %.4f, AnchorY = %.4f, AnchorZ = %.4f,
     }
 end
-local url = %q
+local url = %q .. "?t=" .. tostring(os.time())
 for i = 1, 3 do
     local ok, src = pcall(function() return game:HttpGet(url) end)
     if ok and type(src) == "string" and #src > 100 then
@@ -612,7 +631,7 @@ end
         tostring(Config.Enabled), tostring(Config.AutoDismissPopups), tostring(Config.AutoEquipUnit),
         tostring(Config.TargetUnit), tostring(Config.LobbyGroup), tostring(Config.LevelId), tostring(Config.Difficulty),
         tostring(Config.FriendsOnly), tostring(Config.IsInfinite), tostring(Config.AutoVoteStart), tostring(Config.AutoSkipWave),
-        tostring(Config.OnMatchEnd), tostring(Config.AutoPlace), tostring(Config.AutoUpgrade),
+        tostring(Config.OnMatchEnd), tostring(Config.AutoPlace), tostring(Config.PlaceMode), tostring(Config.AutoUpgrade),
         tostring(Config.PlaceSpacingX), tostring(Config.PlaceSpacingZ), Config.MaxPlaceUnits, Config.MaxUpgrade,
         tostring(Config.SuperBoostFPS), tostring(Config.AutoQueueOnTeleport),
         a.X, a.Y, a.Z, tostring(Config.ScriptUrl)
@@ -626,21 +645,29 @@ end
     return ok
 end
 
-trackConn(LocalPlayer.Idled:Connect(function()
-    if not running then return end
-    pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton2(Vector2.new(0, 0))
-    end)
-end))
-
-trackConn(LocalPlayer.OnTeleport:Connect(function(state)
-    if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
-        queueScriptForTeleport("OnTeleport")
-    elseif state == Enum.TeleportState.Failed then
-        teleportQueued = false
+pcall(function()
+    if LocalPlayer and LocalPlayer.Idled then
+        trackConn(LocalPlayer.Idled:Connect(function()
+            if not running or not VirtualUser then return end
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new(0, 0))
+            end)
+        end))
     end
-end))
+end)
+
+pcall(function()
+    if LocalPlayer and LocalPlayer.OnTeleport then
+        trackConn(LocalPlayer.OnTeleport:Connect(function(state)
+            if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+                queueScriptForTeleport("OnTeleport")
+            elseif state == Enum.TeleportState.Failed then
+                teleportQueued = false
+            end
+        end))
+    end
+end)
 
 -- UI
 local function refreshUI()
@@ -669,6 +696,7 @@ local function refreshUI()
     if uiRefs.ModeBtn and uiRefs.ModeBtn.Parent then uiRefs.ModeBtn.Text = Config.LobbyGroup end
     if uiRefs.DiffBtn and uiRefs.DiffBtn.Parent then uiRefs.DiffBtn.Text = Config.Difficulty end
     if uiRefs.EndBtn and uiRefs.EndBtn.Parent then uiRefs.EndBtn.Text = Config.OnMatchEnd end
+    if uiRefs.PlaceModeBtn and uiRefs.PlaceModeBtn.Parent then uiRefs.PlaceModeBtn.Text = Config.PlaceMode end
     if uiRefs.MaxPlaceBtn and uiRefs.MaxPlaceBtn.Parent then uiRefs.MaxPlaceBtn.Text = tostring(Config.MaxPlaceUnits) end
     if uiRefs.MaxUpgBtn and uiRefs.MaxUpgBtn.Parent then
         uiRefs.MaxUpgBtn.Text = (Config.MaxUpgrade == 0) and "Max" or tostring(Config.MaxUpgrade)
@@ -693,20 +721,47 @@ if getgenv then
     getgenv()._AA_AutoMatchStop = stopScript
 end
 
-local function buildUI()
-    local parent
+local function notify(titleText, bodyText, duration)
+    if not StarterGui then return end
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = titleText,
+            Text = tostring(bodyText),
+            Duration = duration or 5,
+        })
+    end)
+end
+
+local function parentScreenGui(gui)
     if gethui then
         local ok, h = pcall(gethui)
-        if ok and h then parent = h end
+        if ok and h then
+            local old = h:FindFirstChild("AA_AutoMatchUI")
+            if old then pcall(function() old:Destroy() end) end
+            if pcall(function() gui.Parent = h end) and gui.Parent == h then
+                return true
+            end
+        end
     end
-    if not parent then
-        local okCore = pcall(function() return CoreGui.Name end)
-        parent = okCore and CoreGui or LocalPlayer:WaitForChild("PlayerGui")
+    if CoreGui then
+        local old = nil
+        pcall(function() old = CoreGui:FindFirstChild("AA_AutoMatchUI") end)
+        if old then pcall(function() old:Destroy() end) end
+        if pcall(function() gui.Parent = CoreGui end) and gui.Parent == CoreGui then
+            return true
+        end
     end
+    local pg = LocalPlayer and LocalPlayer:WaitForChild("PlayerGui", 10)
+    if pg then
+        local old = pg:FindFirstChild("AA_AutoMatchUI")
+        if old then pcall(function() old:Destroy() end) end
+        gui.Parent = pg
+        return gui.Parent == pg
+    end
+    return false
+end
 
-    local old = parent:FindFirstChild("AA_AutoMatchUI")
-    if old then pcall(function() old:Destroy() end) end
-
+local function buildUI()
     local function corner(inst, r)
         local c = Instance.new("UICorner")
         c.CornerRadius = UDim.new(0, r or 6)
@@ -719,10 +774,12 @@ local function buildUI()
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    gui.Parent = parent
+    if not parentScreenGui(gui) then
+        error("Failed to attach AA_AutoMatchUI to any GUI container")
+    end
     screenGui = gui
 
-    local PANEL_W, HEADER_H, BODY_H, CONTENT_H = 286, 32, 266, 526
+    local PANEL_W, HEADER_H, BODY_H, CONTENT_H = 286, 32, 266, 554
     local main = Instance.new("Frame")
     main.Size = UDim2.new(0, PANEL_W, 0, HEADER_H + BODY_H)
     main.Position = UDim2.new(0, 20, 0.5, -(HEADER_H + BODY_H) / 2)
@@ -868,19 +925,20 @@ local function buildUI()
     uiRefs.StartupBtn = addRow(172, "Auto Setup + Equip", false, "ON")
     local unitBox = addRow(200, "Target Unit", true, Config.TargetUnit, "Carrot")
     uiRefs.AutoPlaceBtn = addRow(228, "Auto Place", false, "ON")
-    uiRefs.AutoUpgradeBtn = addRow(256, "Auto Upgrade", false, "ON")
-    uiRefs.MaxPlaceBtn = addRow(284, "Max Units", false, tostring(Config.MaxPlaceUnits))
-    uiRefs.MaxUpgBtn = addRow(312, "Max Upgrade", false, "Max")
-    local anchorBtn = addRow(340, "Place Center", false, "Set My Pos")
-    uiRefs.VoteBtn = addRow(368, "Auto Vote Start", false, "ON")
-    uiRefs.SkipBtn = addRow(396, "Auto Skip Wave", false, "ON")
-    uiRefs.FriendsBtn = addRow(424, "Friends Only", false, "ON")
-    uiRefs.FpsBtn = addRow(452, "Super Boost FPS", false, "OFF")
-    uiRefs.TeleportBtn = addRow(480, "Keep On Teleport", false, "ON")
+    uiRefs.PlaceModeBtn = addRow(256, "Place Mode", false, Config.PlaceMode)
+    uiRefs.AutoUpgradeBtn = addRow(284, "Auto Upgrade", false, "ON")
+    uiRefs.MaxPlaceBtn = addRow(312, "Max Units", false, tostring(Config.MaxPlaceUnits))
+    uiRefs.MaxUpgBtn = addRow(340, "Max Upgrade", false, "Max")
+    local anchorBtn = addRow(368, "Place Center", false, "Set My Pos")
+    uiRefs.VoteBtn = addRow(396, "Auto Vote Start", false, "ON")
+    uiRefs.SkipBtn = addRow(424, "Auto Skip Wave", false, "ON")
+    uiRefs.FriendsBtn = addRow(452, "Friends Only", false, "ON")
+    uiRefs.FpsBtn = addRow(480, "Super Boost FPS", false, "OFF")
+    uiRefs.TeleportBtn = addRow(508, "Keep On Teleport", false, "ON")
 
     local hint = Instance.new("TextLabel")
     hint.Size = UDim2.new(1, -6, 0, 16)
-    hint.Position = UDim2.new(0, 3, 0, 508)
+    hint.Position = UDim2.new(0, 3, 0, 536)
     hint.BackgroundTransparency = 1
     hint.Text = "RightShift: Show/Hide UI"
     hint.TextColor3 = Color3.fromRGB(122, 130, 148)
@@ -920,6 +978,7 @@ local function buildUI()
         refreshUI()
     end))
     trackConn(uiRefs.AutoPlaceBtn.MouseButton1Click:Connect(function() Config.AutoPlace = not Config.AutoPlace; refreshUI() end))
+    trackConn(uiRefs.PlaceModeBtn.MouseButton1Click:Connect(function() Config.PlaceMode = cycleOption(PLACE_MODES, Config.PlaceMode); refreshUI() end))
     trackConn(uiRefs.AutoUpgradeBtn.MouseButton1Click:Connect(function() Config.AutoUpgrade = not Config.AutoUpgrade; refreshUI() end))
     trackConn(uiRefs.MaxPlaceBtn.MouseButton1Click:Connect(function() Config.MaxPlaceUnits = cycleOption(MAX_PLACE_OPTIONS, Config.MaxPlaceUnits); refreshUI() end))
     trackConn(uiRefs.MaxUpgBtn.MouseButton1Click:Connect(function() Config.MaxUpgrade = cycleOption(MAX_UPGRADE_OPTIONS, Config.MaxUpgrade); refreshUI() end))
@@ -1242,8 +1301,70 @@ local function hasNotEnoughMoneyToast()
     return false
 end
 
+local function installPlacementHook()
+    if getgenv then
+        getgenv()._AA_OnSpawnCaptured = function(remote, methodName, rawArgs)
+            local posIdx, isCF = nil, true
+            for idx, v in ipairs(rawArgs) do
+                local t = typeof(v)
+                if t == "CFrame" then
+                    posIdx, isCF = idx, true
+                elseif t == "Vector3" and not posIdx then
+                    posIdx, isCF = idx, false
+                elseif type(v) == "string" and (isUuid and isUuid(v)) then
+                    cachedWorkingUnitId = v
+                end
+            end
+            if posIdx then
+                local copy = {}
+                for idx, v in ipairs(rawArgs) do copy[idx] = v end
+                capturedSpawnCall = {
+                    remote = remote,
+                    method = methodName,
+                    args = copy,
+                    posIdx = posIdx,
+                    isCF = isCF,
+                }
+            end
+        end
+        if getgenv()._AA_NamecallHooked then return end
+    end
+
+    if not (hookmetamethod and getnamecallmethod) then return end
+    pcall(function()
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if not (checkcaller and checkcaller())
+                and typeof(self) == "Instance"
+                and (method == "InvokeServer" or method == "FireServer")
+                and (self:IsA("RemoteFunction") or self:IsA("RemoteEvent")) then
+                local lname = string.lower(self.Name)
+                if string.find(lname, "spawn", 1, true) or string.find(lname, "place", 1, true) then
+                    local packed = { ... }
+                    local hasPos = false
+                    for _, v in ipairs(packed) do
+                        local t = typeof(v)
+                        if t == "CFrame" or t == "Vector3" then
+                            hasPos = true
+                            break
+                        end
+                    end
+                    if hasPos and getgenv and getgenv()._AA_OnSpawnCaptured then
+                        pcall(getgenv()._AA_OnSpawnCaptured, self, method, packed)
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end)
+        if getgenv then getgenv()._AA_NamecallHooked = true end
+        log("Placement remote hook active.")
+    end)
+end
+
 local function buildRectSpots()
     local a = Config.AnchorPosition
+    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     local sx, sz = Config.PlaceSpacingX, Config.PlaceSpacingZ
     local hz = sz * 0.5
     local offsets = {
@@ -1265,11 +1386,18 @@ local function buildRectSpots()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = exclude
 
+    if root and (root.Position - a).Magnitude > 220 then
+        local anchorCheck = Workspace:Raycast(Vector3.new(a.X, a.Y + 4, a.Z), Vector3.new(0, -30, 0), params)
+        if not anchorCheck then
+            a = root.Position
+        end
+    end
+
     local spots = {}
     local fallbackY = a.Y - 3.0
     for _, off in ipairs(offsets) do
         local p = a + off
-        local hit = Workspace:Raycast(Vector3.new(p.X, p.Y + 14, p.Z), Vector3.new(0, -50, 0), params)
+        local hit = Workspace:Raycast(Vector3.new(p.X, p.Y + 4, p.Z), Vector3.new(0, -28, 0), params)
         table.insert(spots, CFrame.new(hit and hit.Position or Vector3.new(p.X, fallbackY, p.Z)))
     end
     return spots
@@ -1279,7 +1407,165 @@ local function isUuid(s)
     return type(s) == "string" and (string.match(s, "^%x%x%x%x%x%x%x%x%-%x%x%x%x") ~= nil or string.match(s, "^{%x%x%x%x%x%x%x%x%-") ~= nil)
 end
 
-local function getUnitIdCandidates(allowGc)
+local SLOT_KEYS = {
+    Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three,
+    Enum.KeyCode.Four, Enum.KeyCode.Five, Enum.KeyCode.Six,
+}
+
+local function findHotbarSlotButton()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil, 1 end
+
+    local cam = Workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local target = normalizeText(Config.TargetUnit)
+    local candidates = {}
+
+    local spawnRoot = pg:FindFirstChild("spawn_units")
+    local roots = spawnRoot and { spawnRoot, pg } or { pg }
+    local seen = {}
+
+    for passIdx, root in ipairs(roots) do
+        for _, inst in ipairs(root:GetDescendants()) do
+            if inst:IsA("GuiButton") and not seen[inst] and isGuiVisible(inst) then
+                seen[inst] = true
+                local sz = inst.AbsoluteSize
+                local pos = inst.AbsolutePosition
+                local inHotbar = (passIdx == 1) or (pos.Y >= vp.Y * 0.62 and sz.X >= 36 and sz.X <= 150 and sz.Y >= 36 and sz.Y <= 150)
+                if inHotbar and sz.X >= 28 and sz.Y >= 28 then
+                    local texts = getButtonTexts(inst)
+                    local joined = table.concat(texts, " ")
+                    local isMatched = (target ~= "" and string.find(joined, target, 1, true) ~= nil)
+                    local hasCostOrUnit = isMatched or string.find(joined, "¥", 1, true) ~= nil or string.find(joined, "lv.", 1, true) ~= nil
+                    if hasCostOrUnit then
+                        table.insert(candidates, { btn = inst, x = pos.X, matched = isMatched })
+                    end
+                end
+            end
+        end
+        if #candidates > 0 then break end
+    end
+
+    if #candidates == 0 then return nil, 1 end
+    table.sort(candidates, function(a, b) return a.x < b.x end)
+
+    for idx, c in ipairs(candidates) do
+        if c.matched then
+            return c.btn, math.min(idx, 6)
+        end
+    end
+    return candidates[1].btn, 1
+end
+
+local function waitForUnitIncrease(prevCount, timeoutSec)
+    local dl = os.clock() + (timeoutSec or 0.25)
+    while os.clock() < dl do
+        local after = #getOwnedUnitModels()
+        if after > prevCount then
+            return after
+        end
+        task.wait(0.05)
+    end
+    return #getOwnedUnitModels()
+end
+
+local function tryPlaceViaCapturedRemote(cf, curOwned)
+    if not capturedSpawnCall or not capturedSpawnCall.remote or not capturedSpawnCall.remote.Parent then
+        return false, curOwned, nil
+    end
+
+    local args = {}
+    for idx, v in ipairs(capturedSpawnCall.args) do
+        args[idx] = v
+    end
+    args[capturedSpawnCall.posIdx] = capturedSpawnCall.isCF and cf or cf.Position
+
+    local ok, res = invokeOrFire(capturedSpawnCall.remote, table.unpack(args))
+    if ok and type(res) == "string" then
+        return false, curOwned, res
+    end
+    local after = waitForUnitIncrease(curOwned, 0.22)
+    if after > curOwned then
+        return true, after, nil
+    end
+    return false, after, (not ok and type(res) == "string") and res or nil
+end
+
+local function tryPlaceViaScreenClick(cf, curOwned)
+    local slotBtn, slotIdx = findHotbarSlotButton()
+    local cam = Workspace.CurrentCamera
+    if not cam then return false, curOwned end
+
+    if slotBtn then
+        clickGuiButton(slotBtn)
+    end
+    if VirtualInputManager and SLOT_KEYS[slotIdx] then
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, SLOT_KEYS[slotIdx], false, game)
+            task.wait(0.03)
+            VirtualInputManager:SendKeyEvent(false, SLOT_KEYS[slotIdx], false, game)
+        end)
+    end
+    task.wait(0.08)
+
+    local vp = cam.ViewportSize
+    local pt, onScreen = cam:WorldToViewportPoint(cf.Position)
+    local needAim = (not onScreen) or pt.Z <= 0 or pt.X < 40 or pt.X > (vp.X - 40) or pt.Y < 70 or pt.Y > (vp.Y * 0.72)
+
+    local savedType, savedCF = cam.CameraType, cam.CFrame
+    if needAim then
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(cf.Position + Vector3.new(0, 22, 8), cf.Position)
+        task.wait(0.05)
+        pt, onScreen = cam:WorldToViewportPoint(cf.Position)
+    end
+
+    if onScreen and pt.Z > 0 then
+        local vx, vy = pt.X, pt.Y
+        if VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendMouseMoveEvent(vx, vy, game)
+                task.wait(0.03)
+                VirtualInputManager:SendMouseButtonEvent(vx, vy, 0, true, game, 0)
+                task.wait(0.04)
+                VirtualInputManager:SendMouseButtonEvent(vx, vy, 0, false, game, 0)
+            end)
+            pcall(function()
+                VirtualInputManager:SendTouchEvent(9, 0, vx, vy)
+                task.wait(0.04)
+                VirtualInputManager:SendTouchEvent(9, 2, vx, vy)
+            end)
+        elseif VirtualUser then
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton1(Vector2.new(vx, vy))
+            end)
+        end
+    end
+
+    task.wait(0.06)
+    if needAim then
+        cam.CameraType = savedType
+        cam.CFrame = savedCF
+    end
+
+    local after = waitForUnitIncrease(curOwned, 0.25)
+    if after > curOwned then
+        return true, after
+    end
+
+    -- Clear lingering ghost selection if click did not place
+    if VirtualInputManager then
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
+            task.wait(0.02)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
+        end)
+    end
+    return false, after
+end
+
+local function getUnitIdCandidates()
     local out, seen = {}, {}
     local function push(v)
         if v ~= nil and not seen[v] then seen[v] = true; table.insert(out, v) end
@@ -1291,9 +1577,8 @@ local function getUnitIdCandidates(allowGc)
     local target = normalizeText(Config.TargetUnit)
     local prio, sec = {}, {}
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    local rootGui = pg and ((not allowGc and pg:FindFirstChild("spawn_units")) or pg)
-    if rootGui then
-        for _, inst in ipairs(rootGui:GetDescendants()) do
+    if pg then
+        for _, inst in ipairs(pg:GetDescendants()) do
             if inst ~= screenGui then
                 if inst:IsA("StringValue") and isUuid(inst.Value) then
                     local txt = inst.Parent and table.concat(getButtonTexts(inst.Parent), " ") or ""
@@ -1309,19 +1594,14 @@ local function getUnitIdCandidates(allowGc)
         end
     end
 
-    for _, fn in ipairs({ "_stats", "Equipped", "Units", "Hotbar", "Data" }) do
-        local f = LocalPlayer:FindFirstChild(fn)
-        if f then
-            for _, inst in ipairs(f:GetDescendants()) do
-                if inst:IsA("StringValue") and isUuid(inst.Value) then table.insert(sec, inst.Value) end
-                for _, v in pairs(inst:GetAttributes()) do
-                    if isUuid(v) then table.insert(sec, v) end
-                end
-            end
+    for _, inst in ipairs(LocalPlayer:GetDescendants()) do
+        if inst:IsA("StringValue") and isUuid(inst.Value) then table.insert(sec, inst.Value) end
+        for _, v in pairs(inst:GetAttributes()) do
+            if isUuid(v) then table.insert(sec, v) end
         end
     end
 
-    if allowGc and cachedGcIds == nil and getgc then
+    if cachedGcIds == nil and getgc then
         cachedGcIds = { matched = {}, equipped = {} }
         pcall(function()
             for _, t in ipairs(getgc(true)) do
@@ -1351,23 +1631,42 @@ local function getUnitIdCandidates(allowGc)
     return out
 end
 
+local function tryPlaceViaRemote(cf, curOwned)
+    local spawnRemote = getFirstEndpoint(Config.Remotes.SpawnUnitCandidates)
+    if not spawnRemote then return false, curOwned, nil end
+
+    local isRf = spawnRemote:IsA("RemoteFunction")
+    local ids = getUnitIdCandidates()
+    for _, uid in ipairs(ids) do
+        if hasNotEnoughMoneyToast() then
+            return false, curOwned, "not enough money"
+        end
+        local ok, res = invokeOrFire(spawnRemote, uid, cf)
+        if type(res) == "string" then
+            return false, curOwned, res
+        elseif ok and res ~= false then
+            local after = waitForUnitIncrease(curOwned, isRf and 0.18 or 0.15)
+            if after > curOwned then
+                cachedWorkingUnitId = uid
+                return true, after, nil
+            end
+        end
+    end
+    return false, curOwned, nil
+end
+
 local function tryPlaceUnits(ownedCount)
     if not Config.AutoPlace or ownedCount >= Config.MaxPlaceUnits then return false end
     if ownedCount > 0 and os.clock() < globalPlacePauseUntil then return false end
 
-    local spawnRemote = getFirstEndpoint(Config.Remotes.SpawnUnitCandidates)
-    if not spawnRemote then return false end
-
     local yen, yenSrc = getPlayerYen()
     if yenSrc == "stats" and yen and yen < 300 then return false end
-
-    if not cachedMatchSpots then cachedMatchSpots = buildRectSpots() end
-    local ids = getUnitIdCandidates(false)
-    if #ids <= 4 and not cachedWorkingUnitId and cachedGcIds == nil then
-        ids = getUnitIdCandidates(true)
+    if hasNotEnoughMoneyToast() then
+        globalPlacePauseUntil = os.clock() + 1.5
+        return false
     end
 
-    local isRf = spawnRemote:IsA("RemoteFunction")
+    if not cachedMatchSpots then cachedMatchSpots = buildRectSpots() end
     local total = #cachedMatchSpots
     local curOwned, placedAny = ownedCount, false
 
@@ -1375,53 +1674,57 @@ local function tryPlaceUnits(ownedCount)
         if not isActive() or curOwned >= Config.MaxPlaceUnits then break end
         local cy, csrc = getPlayerYen()
         if csrc == "stats" and cy and cy < 300 then break end
+        if hasNotEnoughMoneyToast() then break end
 
         local cf = cachedMatchSpots[spotCursor]
         spotCursor = (spotCursor % total) + 1
-        local placedHere, stopAll = false, false
+        local placedHere, errText = false, nil
 
-        for _, uid in ipairs(ids) do
-            if hasNotEnoughMoneyToast() then
-                stopAll = true
-                break
-            end
-            local ok, res = invokeOrFire(spawnRemote, uid, cf)
-            if ok and type(res) == "string" then
-                local low = string.lower(res)
-                if string.find(low, "cannot place more", 1, true) or string.find(low, "limit", 1, true) then
-                    globalPlacePauseUntil = os.clock() + 3.0
-                    stopAll = true
-                    break
-                elseif string.find(low, "money", 1, true) or string.find(low, "yen", 1, true) or string.find(low, "afford", 1, true) then
-                    stopAll = true
-                    break
-                end
-            elseif ok and res ~= false then
-                task.wait(isRf and 0.08 or 0.05)
-                local after = #getOwnedUnitModels()
-                if after > curOwned then
-                    cachedWorkingUnitId = uid
-                    curOwned = after
-                    placedAny, placedHere = true, true
-                    setStatus(string.format("Placed (%d/%d)", after, Config.MaxPlaceUnits))
-                    log("Placed %s [%d/%d]", tostring(uid), after, Config.MaxPlaceUnits)
-                    break
-                end
-            elseif not ok and type(res) == "string" then
-                local low = string.lower(res)
-                if string.find(low, "cannot place more", 1, true) or string.find(low, "limit", 1, true) then
-                    globalPlacePauseUntil = os.clock() + 3.0
-                    stopAll = true
-                    break
-                end
+        if Config.PlaceMode ~= "Remote" and capturedSpawnCall then
+            local okCap, newCount, capErr = tryPlaceViaCapturedRemote(cf, curOwned)
+            curOwned, errText = newCount, capErr
+            if okCap then
+                placedHere, placedAny = true, true
+                setStatus(string.format("Placed [Hook] (%d/%d)", curOwned, Config.MaxPlaceUnits))
+                log("Placed [Hook] [%d/%d]", curOwned, Config.MaxPlaceUnits)
             end
         end
 
-        if stopAll then break end
+        if not placedHere and not errText and (Config.PlaceMode == "Hybrid" or Config.PlaceMode == "Screen Click") then
+            setStatus("Placing via Slot+Tap...")
+            local okClick, newCount = tryPlaceViaScreenClick(cf, curOwned)
+            curOwned = newCount
+            if okClick then
+                placedHere, placedAny = true, true
+                setStatus(string.format("Placed [Click] (%d/%d)", curOwned, Config.MaxPlaceUnits))
+                log("Placed [Click] [%d/%d]", curOwned, Config.MaxPlaceUnits)
+            end
+        end
+
+        if not placedHere and not errText and (Config.PlaceMode == "Hybrid" or Config.PlaceMode == "Remote") then
+            local okRem, newCount, remErr = tryPlaceViaRemote(cf, curOwned)
+            curOwned, errText = newCount, remErr
+            if okRem then
+                placedHere, placedAny = true, true
+                setStatus(string.format("Placed [Remote] (%d/%d)", curOwned, Config.MaxPlaceUnits))
+                log("Placed [Remote] [%d/%d]", curOwned, Config.MaxPlaceUnits)
+            end
+        end
+
+        if type(errText) == "string" then
+            local low = string.lower(errText)
+            if string.find(low, "cannot place more", 1, true) or string.find(low, "limit", 1, true) then
+                globalPlacePauseUntil = os.clock() + 3.0
+                break
+            elseif string.find(low, "money", 1, true) or string.find(low, "yen", 1, true) or string.find(low, "afford", 1, true) then
+                globalPlacePauseUntil = os.clock() + 1.2
+                break
+            end
+        end
+
         if placedHere then
-            task.wait(0.05)
-        elseif not cachedWorkingUnitId and i >= 6 then
-            if cachedGcIds == nil then getUnitIdCandidates(true) end
+            task.wait(0.08)
+        elseif i >= 3 and curOwned == ownedCount and not capturedSpawnCall and not cachedWorkingUnitId then
             break
         end
     end
@@ -1755,8 +2058,16 @@ local function handleMatch()
     end
 end
 
-buildUI()
+log("Booting UI...")
+local uiOk, uiErr = xpcall(buildUI, debug and debug.traceback or tostring)
+if not uiOk then
+    warn("[AA-AutoMatch] buildUI failed: " .. tostring(uiErr))
+    notify("AA Auto Match Error", tostring(uiErr), 8)
+    return
+end
 if Config.SuperBoostFPS then setSuperBoostFPS(true) end
+installPlacementHook()
+notify("AA Auto Match", "Loaded cleanly!", 3)
 log("Loaded (Mode=%s, Level=%s, Unit=%s, BoostFPS=%s, KeepOnTP=%s)", Config.LobbyGroup, Config.LevelId, Config.TargetUnit, tostring(Config.SuperBoostFPS), tostring(Config.AutoQueueOnTeleport))
 
 while running do
