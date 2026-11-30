@@ -65,6 +65,7 @@ local Config = {
     MaxPlaceUnits = 6,
     MaxUpgrade = 0,                -- 0 = Max
     AutoPlayDelay = 0.2,
+    AutoPlayDelay = 0.35,
 
     -- FPS Boost (default OFF)
     SuperBoostFPS = false,
@@ -75,6 +76,7 @@ local Config = {
 
     -- Timings & hotkey
     LoopDelay = 0.2,
+    LoopDelay = 0.3,
     PodSearchTimeout = 15,
     NoticeWaitSeconds = 5.2,
     ToggleKey = Enum.KeyCode.RightShift,
@@ -129,9 +131,18 @@ local savedLighting = nil
 local cachedMatchSpots = nil
 local cachedWorkingUnitId = nil
 local cachedGcIds = nil
+local cachedYenStat = nil
 local cachedYenLabel = nil
+local cachedClickAnywhereLbl = nil
+local watchedToastLabels = setmetatable({}, { __mode = "k" })
 local blockedSpots = {}
+local guiWatcherConnected = false
+local skipGuiDirty = true
 local lastSkipAttempt = 0
+local lastSkipGuiScan = 0
+local lastYenGuiScan = 0
+local lastToastScan = 0
+local lastResultGuiScan = 0
 local lastAutoPlayAttempt = 0
 local globalPlacePauseUntil = 0
 local globalUpgradePauseUntil = 0
@@ -274,6 +285,18 @@ local function findVisibleButton(predicate)
                 local texts = getButtonTexts(inst)
                 local ok, matched = predicate(inst, texts)
                 if ok then return inst, matched or texts[1] or "" end
+    for _, container in ipairs(pg:GetChildren()) do
+        local isEnabled = container:IsA("ScreenGui") and container.Enabled and container ~= screenGui
+        if isEnabled or (not container:IsA("ScreenGui") and container:IsA("GuiObject") and container.Visible) then
+            for _, inst in ipairs(container:GetDescendants()) do
+                if inst:IsA("GuiButton") and isGuiVisible(inst) then
+                    local sz = inst.AbsoluteSize
+                    if sz.X > 4 and sz.Y > 4 then
+                        local texts = getButtonTexts(inst)
+                        local ok, matched = predicate(inst, texts)
+                        if ok then return inst, matched or texts[1] or "" end
+                    end
+                end
             end
         end
     end
@@ -586,6 +609,39 @@ local function sweepWorkspaceForFPS()
     for _, inst in ipairs(Workspace:GetChildren()) do optimizeObjectForFPS(inst) end
     for _, inst in ipairs(Workspace:GetDescendants()) do
         if inst and inst.Parent then optimizeObjectForFPS(inst) end
+    for _, inst in ipairs(Lighting:GetChildren()) do optimizeObjectForFPS(inst) end
+
+    -- Fast top-level sweep: destroy map folders/parts in one call without scanning their descendants
+    for _, child in ipairs(Workspace:GetChildren()) do
+        if child and child.Parent then
+            local lname = string.lower(child.Name)
+            if child == fpsFloorPart or child:IsA("Terrain") or child:IsA("Camera") then
+                -- protected
+            elseif lname == "_data" or lname == "_lobbies" then
+                -- protected
+            elseif ENEMY_CONTAINERS[lname] then
+                pcall(function() child:ClearAllChildren() end)
+            elseif lname == "_units" or lname == "units" then
+                for _, d in ipairs(child:GetDescendants()) do
+                    if d and d.Parent then optimizeObjectForFPS(d) end
+                end
+            else
+                local isPlayerChar = false
+                for _, plr in ipairs(Players:GetPlayers()) do
+                    if plr.Character == child then
+                        isPlayerChar = true
+                        break
+                    end
+                end
+                if isPlayerChar then
+                    for _, d in ipairs(child:GetDescendants()) do
+                        if d and d.Parent then optimizeObjectForFPS(d) end
+                    end
+                else
+                    optimizeObjectForFPS(child)
+                end
+            end
+        end
     end
 end
 
@@ -600,6 +656,8 @@ local function setSuperBoostFPS(enabled)
             }
         end
         pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+        pcall(function() settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01 end)
+        pcall(function() UserSettings():GetService("UserGameSettings").SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1 end)
         pcall(function()
             Lighting.GlobalShadows = false
             Lighting.FogEnd = 9e9
@@ -616,6 +674,17 @@ local function setSuperBoostFPS(enabled)
                     else
                         task.defer(optimizeObjectForFPS, inst)
                     end
+                if not Config.SuperBoostFPS or inst == fpsFloorPart then return end
+                local dataFolder = Workspace:FindFirstChild("_DATA")
+                if dataFolder and inst:IsDescendantOf(dataFolder) then return end
+                if isPureEffectObject(inst) then
+                    pcall(function() inst:Destroy() end)
+                    return
+                end
+                if inst:IsA("Model") then
+                    task.delay(0.25, optimizeObjectForFPS, inst)
+                else
+                    task.defer(optimizeObjectForFPS, inst)
                 end
             end))
             table.insert(fpsConnections, Lighting.DescendantAdded:Connect(function(inst)
@@ -1293,11 +1362,15 @@ local function parseStrictNumber(str)
 end
 
 local function getPlayerYen()
+    if cachedYenStat and cachedYenStat.Parent then
+        return cachedYenStat.Value, "stats"
+    end
     local stats = LocalPlayer:FindFirstChild("_stats") or LocalPlayer:FindFirstChild("leaderstats")
     if stats then
         for _, name in ipairs({ "resource", "Resource", "yen", "Yen", "Cash", "Money", "Gold" }) do
             local v = stats:FindFirstChild(name)
             if v and (v:IsA("IntValue") or v:IsA("NumberValue")) then
+                cachedYenStat = v
                 return v.Value, "stats"
             end
         end
@@ -1312,6 +1385,12 @@ local function getPlayerYen()
         if v and v >= 300 then return v, "gui" end
     end
 
+    local now = os.clock()
+    if (now - lastYenGuiScan) < 1.5 then
+        return nil, "none"
+    end
+    lastYenGuiScan = now
+
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if pg then
         local bestVal, bestLbl = nil, nil
@@ -1321,6 +1400,16 @@ local function getPlayerYen()
                     local val = parseStrictNumber(d.Text)
                     if val and (not bestVal or val > bestVal) then
                         bestVal, bestLbl = val, d
+        for _, sg in ipairs(pg:GetChildren()) do
+            if sg:IsA("ScreenGui") and sg.Enabled and sg ~= screenGui then
+                for _, d in ipairs(sg:GetDescendants()) do
+                    if d:IsA("TextLabel") and isGuiVisible(d) and not d:FindFirstAncestorWhichIsA("GuiButton") then
+                        if string.find(d.Text or "", "¥", 1, true) then
+                            local val = parseStrictNumber(d.Text)
+                            if val and (not bestVal or val > bestVal) then
+                                bestVal, bestLbl = val, d
+                            end
+                        end
                     end
                 end
             end
@@ -1339,12 +1428,68 @@ local function hasNotEnoughMoneyToast()
     for _, d in ipairs(pg:GetDescendants()) do
         if d:IsA("TextLabel") and isGuiVisible(d) and d.TextTransparency < 0.9 then
             local t = normalizeText(d.Text)
+    for lbl in pairs(watchedToastLabels) do
+        if lbl.Parent and isGuiVisible(lbl) and lbl.TextTransparency < 0.9 then
+            local t = normalizeText(lbl.Text)
             if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
                 return true
+            end
+        elseif not lbl.Parent then
+            watchedToastLabels[lbl] = nil
+        end
+    end
+
+    local now = os.clock()
+    if (now - lastToastScan) < 1.5 then
+        return false
+    end
+    lastToastScan = now
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, sg in ipairs(pg:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= screenGui then
+            for _, d in ipairs(sg:GetDescendants()) do
+                if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.9 then
+                    local t = normalizeText(d.Text)
+                    if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
+                        watchedToastLabels[d] = true
+                        return true
+                    end
+                end
             end
         end
     end
     return false
+end
+
+local function installGuiWatcher()
+    if guiWatcherConnected then return end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return end
+    guiWatcherConnected = true
+
+    local function inspectAddedGui(inst)
+        if not inst or not inst.Parent then return end
+        if screenGui and inst:IsDescendantOf(screenGui) then return end
+        if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+            local t = normalizeText(inst.Text)
+            if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
+                watchedToastLabels[inst] = true
+            elseif string.find(t, "skip", 1, true) or string.find(t, "bỏ qua", 1, true)
+                or string.find(t, "chuyển đợt", 1, true) or t == "yes" or t == "có" then
+                skipGuiDirty = true
+            elseif string.find(t, "nhấp vào bất kỳ", 1, true) or string.find(t, "click anywhere", 1, true) then
+                cachedClickAnywhereLbl = inst
+            end
+        elseif inst:IsA("GuiButton") or inst:IsA("ScreenGui") then
+            skipGuiDirty = true
+        end
+    end
+
+    trackConn(pg.DescendantAdded:Connect(function(inst)
+        task.defer(inspectAddedGui, inst)
+    end))
 end
 
 local function buildRectSpots()
@@ -1707,6 +1852,7 @@ local function trySkipWave()
 
     local now = os.clock()
     if (now - lastSkipAttempt) < 0.12 then return end
+    if (now - lastSkipAttempt) < 0.2 then return end
     lastSkipAttempt = now
 
     if cachedSkipBtn and cachedSkipBtn.Parent and isGuiVisible(cachedSkipBtn) then
@@ -1721,6 +1867,9 @@ local function trySkipWave()
     end
 
     if not cachedSkipBtn then
+    if not cachedSkipBtn and (skipGuiDirty or (now - lastSkipGuiScan) >= 1.0) then
+        skipGuiDirty = false
+        lastSkipGuiScan = now
         local btn = findVisibleButton(isSkipButton)
         if btn then
             cachedSkipBtn = btn
@@ -1729,6 +1878,8 @@ local function trySkipWave()
     end
 
     if (now - lastSkipRemoteAttempt) >= 0.3 then
+    local remoteInterval = cachedSkipBtn and 0.25 or 0.6
+    if (now - lastSkipRemoteAttempt) >= remoteInterval then
         lastSkipRemoteAttempt = now
         for _, r in ipairs(getSkipRemotes()) do
             task.spawn(invokeOrFire, r)
@@ -1737,6 +1888,13 @@ local function trySkipWave()
 end
 
 local function findClickAnywhereLabel()
+    if cachedClickAnywhereLbl and cachedClickAnywhereLbl.Parent and isGuiVisible(cachedClickAnywhereLbl) then
+        local t = normalizeText(cachedClickAnywhereLbl.Text)
+        if string.find(t, "nhấp vào bất kỳ", 1, true) or string.find(t, "nhap vao bat ky", 1, true)
+            or string.find(t, "click anywhere", 1, true) or string.find(t, "tap anywhere", 1, true) then
+            return cachedClickAnywhereLbl
+        end
+    end
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pg then return nil end
     for _, d in ipairs(pg:GetDescendants()) do
@@ -1745,6 +1903,17 @@ local function findClickAnywhereLabel()
             if string.find(t, "nhấp vào bất kỳ", 1, true) or string.find(t, "nhap vao bat ky", 1, true)
                 or string.find(t, "click anywhere", 1, true) or string.find(t, "tap anywhere", 1, true) then
                 return d
+    for _, sg in ipairs(pg:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= screenGui then
+            for _, d in ipairs(sg:GetDescendants()) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and isGuiVisible(d) then
+                    local t = normalizeText(d.Text)
+                    if string.find(t, "nhấp vào bất kỳ", 1, true) or string.find(t, "nhap vao bat ky", 1, true)
+                        or string.find(t, "click anywhere", 1, true) or string.find(t, "tap anywhere", 1, true) then
+                        cachedClickAnywhereLbl = d
+                        return d
+                    end
+                end
             end
         end
     end
@@ -1786,6 +1955,9 @@ local function isResultsVisible()
     local fin = df and df:FindFirstChild("GameFinished")
     if fin and fin:IsA("BoolValue") and fin.Value then return true end
     if findClickAnywhereLabel() then return true end
+    if cachedClickAnywhereLbl and cachedClickAnywhereLbl.Parent and isGuiVisible(cachedClickAnywhereLbl) then
+        return true
+    end
 
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if pg then
@@ -1800,6 +1972,13 @@ local function isResultsVisible()
         end
     end
 
+    local now = os.clock()
+    if (now - lastResultGuiScan) < 1.2 then
+        return false
+    end
+    lastResultGuiScan = now
+
+    if findClickAnywhereLabel() then return true end
     return findVisibleButton(function(_, texts)
         return hasExactText(texts, "tiếp theo", "tiep theo", "next", "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep")
     end) ~= nil
@@ -1819,6 +1998,7 @@ local function handleMatch()
 
     setStatus("In match: running")
     log("In match — ready.")
+    installGuiWatcher()
     local voted = false
     local inMatchActive = true
     local lastFpsSweep = 0
@@ -1837,6 +2017,7 @@ local function handleMatch()
                 pcall(trySkipWave)
             end
             task.wait(0.12)
+            task.wait(0.2)
         end
     end)
 
