@@ -358,18 +358,46 @@ local function getOwnedUnitModels()
     return owned
 end
 
--- Super Boost FPS (default OFF; protects _LOBBIES, _DATA, players, and owned towers)
+-- Super Boost FPS (default OFF: deletes map, VFX/SFX, and spawned enemies; keeps only units, players, _DATA, _LOBBIES)
 local DELETE_CONTAINERS = {
-    _map = true, map = true, maps = true, environment = true, scenery = true,
+    _map = true, map = true, maps = true, world = true, environment = true, scenery = true,
     decor = true, props = true, buildings = true, trees = true, visuals = true,
     clientmap = true, lobbymap = true, _fx = true, fx = true, vfx = true,
-    effects = true, debris = true, _vfx = true,
+    effects = true, debris = true, _vfx = true, projectiles = true, _projectiles = true,
     _enemies = true, enemies = true, _mobs = true, mobs = true, _creeps = true, creeps = true,
+    enemy = true, npcs = true,
 }
 
 local ENEMY_CONTAINERS = {
-    _enemies = true, enemies = true, _mobs = true, mobs = true, _creeps = true, creeps = true,
+    _enemies = true, enemies = true, _mobs = true, mobs = true,
+    _creeps = true, creeps = true, enemy = true, npcs = true,
 }
+
+local function isPlacedUnitModel(model)
+    if not model or not model:IsA("Model") then return false end
+    if isOwnedUnitModel(model) then return true end
+
+    local owner = model:FindFirstChild("Owner")
+    if owner and owner:IsA("ValueBase") and owner.Value ~= nil then return true end
+
+    local stats = model:FindFirstChild("_stats")
+    if stats then
+        if stats:FindFirstChild("hp") or stats:FindFirstChild("HP")
+            or stats:FindFirstChild("health") or stats:FindFirstChild("Health")
+            or stats:FindFirstChild("max_hp") or stats:FindFirstChild("MaxHealth")
+            or stats:FindFirstChild("walkspeed") or stats:FindFirstChild("WalkSpeed") then
+            return false
+        end
+        local pVal = stats:FindFirstChild("player") or stats:FindFirstChild("Player") or stats:FindFirstChild("owner")
+        if pVal and pVal:IsA("ValueBase") and pVal.Value ~= nil then return true end
+        if stats:FindFirstChild("upgrade") or stats:FindFirstChild("Upgrade")
+            or stats:FindFirstChild("upgrade_cost") or stats:FindFirstChild("damage")
+            or stats:FindFirstChild("Damage") or stats:FindFirstChild("range") then
+            return true
+        end
+    end
+    return false
+end
 
 local function removeSafetyFloor()
     if fpsFloorPart then
@@ -386,7 +414,7 @@ local function ensureSafetyFloor()
     if not fpsFloorPart or not fpsFloorPart.Parent then
         local p = Instance.new("Part")
         p.Name = "_AA_FPS_Floor"
-        p.Size = Vector3.new(90, 2, 90)
+        p.Size = Vector3.new(120, 2, 120)
         p.Anchored = true
         p.CanCollide = true
         p.Transparency = 1
@@ -394,9 +422,19 @@ local function ensureSafetyFloor()
         p.CFrame = CFrame.new(root.Position.X, root.Position.Y - 4, root.Position.Z)
         p.Parent = Workspace
         fpsFloorPart = p
-    elseif (root.Position - fpsFloorPart.Position).Magnitude > 35 then
+    elseif (root.Position - fpsFloorPart.Position).Magnitude > 40 then
         fpsFloorPart.CFrame = CFrame.new(root.Position.X, root.Position.Y - 4, root.Position.Z)
     end
+end
+
+local function isInUnitFolder(inst)
+    for _, folderName in ipairs({ "_UNITS", "Units" }) do
+        local uf = Workspace:FindFirstChild(folderName)
+        if uf and (inst == uf or inst:IsDescendantOf(uf)) then
+            return uf
+        end
+    end
+    return nil
 end
 
 local function isProtectedObject(inst)
@@ -414,23 +452,29 @@ local function isProtectedObject(inst)
         end
     end
 
-    for _, folderName in ipairs({ "_UNITS", "Units" }) do
-        local uf = Workspace:FindFirstChild(folderName)
-        if uf then
-            if inst == uf then return true end
-            if inst:IsDescendantOf(uf) then
-                local cur = inst
-                while cur and cur ~= uf do
-                    if cur:IsA("Model") and (isOwnedUnitModel(cur) or cur:FindFirstChild("_stats") ~= nil) then
-                        return true
-                    end
-                    cur = cur.Parent
-                end
+    local uf = isInUnitFolder(inst)
+    if uf then
+        if inst == uf then return true end
+        local cur = inst
+        while cur and cur ~= uf do
+            if cur:IsA("Model") and isPlacedUnitModel(cur) then
+                return true
             end
+            cur = cur.Parent
         end
     end
 
+    if inst:IsA("Model") and isPlacedUnitModel(inst) then
+        return true
+    end
     return false
+end
+
+local function isPureEffectObject(inst)
+    return inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke") or inst:IsA("Fire")
+        or inst:IsA("Sparkles") or inst:IsA("Beam") or inst:IsA("Explosion") or inst:IsA("Highlight")
+        or inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight")
+        or inst:IsA("SelectionBox") or inst:IsA("SelectionSphere") or inst:IsA("Sound")
 end
 
 local function optimizeObjectForFPS(inst)
@@ -448,25 +492,28 @@ local function optimizeObjectForFPS(inst)
     local dataFolder = Workspace:FindFirstChild("_DATA")
     if dataFolder and (inst == dataFolder or inst:IsDescendantOf(dataFolder)) then return end
 
-    if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke") or inst:IsA("Fire")
-        or inst:IsA("Sparkles") or inst:IsA("Beam") or inst:IsA("Explosion") or inst:IsA("Highlight")
-        or inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight")
-        or inst:IsA("SelectionBox") or inst:IsA("SelectionSphere") or inst:IsA("Decal")
-        or inst:IsA("Texture") or inst:IsA("SurfaceAppearance") or inst:IsA("BillboardGui")
-        or inst:IsA("SurfaceGui") or inst:IsA("Sound") or inst:IsA("Accessory")
-        or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("ShirtGraphic") or inst:IsA("CharacterMesh") then
+    -- Strip attack/skill/ambient effects everywhere (even inside units)
+    if isPureEffectObject(inst) then
         pcall(function() inst:Destroy() end)
         return
     end
 
+    -- Keep placed units (and players / _LOBBIES / _DATA) intact; only simplify BaseParts
     if isProtectedObject(inst) then
         if inst:IsA("BasePart") then
             pcall(function()
                 inst.CastShadow = false
-                inst.Material = Enum.Material.SmoothPlastic
                 inst.Reflectance = 0
             end)
         end
+        return
+    end
+
+    -- Strip cosmetic clutter on non-unit objects
+    if inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance")
+        or inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") or inst:IsA("Accessory")
+        or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("ShirtGraphic") or inst:IsA("CharacterMesh") then
+        pcall(function() inst:Destroy() end)
         return
     end
 
@@ -489,16 +536,20 @@ local function optimizeObjectForFPS(inst)
         cur = cur.Parent
     end
 
+    -- In match: wipe all map objects and spawned mobs, leaving only units + player
     if not isInLobby() then
-        if inst:IsA("Model") then
-            if lname == "_units" or lname == "units" or isOwnedUnitModel(inst) or inst:FindFirstChild("_stats") then
-                return
-            end
-            if inst:FindFirstChildOfClass("Humanoid") or inst:FindFirstChildOfClass("AnimationController") or inst.Parent == Workspace then
+        local uf = isInUnitFolder(inst)
+        if uf then
+            if inst:IsA("Model") and not isPlacedUnitModel(inst) then
                 pcall(function() inst:Destroy() end)
-                return
             end
-        elseif inst.Parent == Workspace and (inst:IsA("BasePart") or inst:IsA("Folder")) then
+            return
+        end
+
+        if inst:IsA("Model") then
+            pcall(function() inst:Destroy() end)
+            return
+        elseif inst.Parent == Workspace and (inst:IsA("BasePart") or inst:IsA("Folder") or inst:IsA("MeshPart")) then
             if lname ~= "_units" and lname ~= "units" then
                 pcall(function() inst:Destroy() end)
                 return
