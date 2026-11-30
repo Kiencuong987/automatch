@@ -544,6 +544,35 @@ local function isProtectedObject(inst)
     return false
 end
 
+local function isGameLoading()
+    if not game:IsLoaded() then return true end
+    local root = LocalPlayer and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return true end
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        for _, sg in ipairs(pg:GetChildren()) do
+            if sg:IsA("ScreenGui") and sg.Enabled and sg ~= screenGui then
+                local ln = string.lower(sg.Name)
+                if string.find(ln, "load", 1, true) or string.find(ln, "teleport", 1, true) or string.find(ln, "travel", 1, true) then
+                    local f = sg:FindFirstChildWhichIsA("GuiObject", true)
+                    if f and f.Visible then return true end
+                end
+                for _, d in ipairs(sg:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Visible and d.Text ~= "" then
+                        local lt = normalizeText(d.Text)
+                        if string.find(lt, "du hành đến", 1, true) or string.find(lt, "traveling to", 1, true)
+                            or string.find(lt, "gợi ý:", 1, true) then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function isPureEffectObject(inst)
     return inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke") or inst:IsA("Fire")
         or inst:IsA("Sparkles") or inst:IsA("Beam") or inst:IsA("Explosion") or inst:IsA("Highlight")
@@ -567,10 +596,20 @@ local function optimizeObjectForFPS(inst)
     if inst == fpsFloorPart or inst:IsA("Terrain") or inst:IsA("Camera") then return end
 
     if inst:IsDescendantOf(Lighting) then
-        if inst:IsA("PostEffect") or inst:IsA("Light") then
+        if inst:IsA("PostEffect") or inst:IsA("Light") or inst:IsA("Clouds") then
             pcall(function() inst.Enabled = false end)
-        elseif inst:IsA("Sky") or inst:IsA("Atmosphere") or inst:IsA("Clouds") then
-            pcall(function() inst:Destroy() end)
+        elseif inst:IsA("Atmosphere") then
+            pcall(function()
+                inst.Density = 0
+                inst.Offset = 0
+                inst.Glare = 0
+                inst.Haze = 0
+            end)
+        elseif inst:IsA("Sky") then
+            pcall(function()
+                inst.CelestialBodiesShown = false
+                inst.StarCount = 0
+            end)
         end
         return
     end
@@ -672,7 +711,7 @@ local function optimizeObjectForFPS(inst)
 end
 
 local function sweepWorkspaceForFPS()
-    if not Config.SuperBoostFPS then return end
+    if not Config.SuperBoostFPS or isGameLoading() then return end
     ensureSafetyFloor()
 
     local terrain = Workspace:FindFirstChildOfClass("Terrain")
@@ -753,7 +792,7 @@ local function setSuperBoostFPS(enabled)
         sweepWorkspaceForFPS()
         if #fpsConnections == 0 then
             table.insert(fpsConnections, Workspace.DescendantAdded:Connect(function(inst)
-                if not Config.SuperBoostFPS or inst == fpsFloorPart then return end
+                if not Config.SuperBoostFPS or inst == fpsFloorPart or isGameLoading() then return end
                 local dataFolder = Workspace:FindFirstChild("_DATA")
                 if dataFolder then
                     if inst:IsDescendantOf(dataFolder) then return end
@@ -806,7 +845,7 @@ local function queueScriptForTeleport(reason)
     local a = Config.AnchorPosition
     local payload = string.format([[
 if not game:IsLoaded() then game.Loaded:Wait() end
-task.wait(1.5)
+task.wait(3.0)
 if getgenv then
     getgenv()._AA_QueuedConfig = {
         Enabled = %s, AutoDismissPopups = %s, AutoEquipUnit = %s,
@@ -2045,15 +2084,19 @@ local function isResultsVisible()
 end
 
 local function handleMatch()
-    setStatus("In match: waiting ready...")
-    local dl = os.clock() + 10
+    setStatus("In match: waiting load...")
+    local dl = os.clock() + 25
     while isActive() and not isInLobby() and os.clock() < dl do
         local spawnOk = getFirstEndpoint(Config.Remotes.SpawnUnitCandidates) ~= nil
         local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        local hudOk = (LocalPlayer:FindFirstChild("_stats") ~= nil) or (pg and pg:FindFirstChild("spawn_units") ~= nil)
-        if spawnOk and hudOk then break end
-        task.wait(0.25)
+        local hudOk = (LocalPlayer:FindFirstChild("_stats") ~= nil) and (pg and pg:FindFirstChild("spawn_units") ~= nil)
+        if spawnOk and hudOk and not isGameLoading() then break end
+        task.wait(0.3)
     end
+    if not isActive() or isInLobby() then return end
+
+    -- Let client map/lighting finish initializing before wiping visuals
+    task.wait(1.2)
     if not isActive() or isInLobby() then return end
 
     setStatus("In match: running")
@@ -2080,7 +2123,7 @@ local function handleMatch()
     end)
 
     if Config.SuperBoostFPS then
-        sweepWorkspaceForFPS()
+        setSuperBoostFPS(true)
     end
 
     while isActive() and not isInLobby() do
@@ -2208,8 +2251,21 @@ if not uiOk then
     notify("AA Auto Match Error", tostring(uiErr), 8)
     return
 end
-if Config.SuperBoostFPS then setSuperBoostFPS(true) end
 if Config.FpsCap and Config.FpsCap > 0 then applyFpsCap(Config.FpsCap) end
+if Config.SuperBoostFPS then
+    task.spawn(function()
+        local waitEnd = os.clock() + 25
+        while running and Config.SuperBoostFPS and isGameLoading() and os.clock() < waitEnd do
+            task.wait(0.35)
+        end
+        if running and Config.SuperBoostFPS then
+            task.wait(1.0)
+            if running and Config.SuperBoostFPS then
+                setSuperBoostFPS(true)
+            end
+        end
+    end)
+end
 notify("AA Auto Match", "Config: " .. getConfigFilePath(), 3)
 log("Loaded (Mode=%s, Level=%s, Unit=%s, BoostFPS=%s, KeepOnTP=%s)", Config.LobbyGroup, Config.LevelId, Config.TargetUnit, tostring(Config.SuperBoostFPS), tostring(Config.AutoQueueOnTeleport))
 
