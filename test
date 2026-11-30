@@ -60,8 +60,8 @@ local Config = {
     AutoPlace = true,
     AutoUpgrade = true,
     AnchorPosition = Vector3.new(-2945.56, 94.81, -692.66),
-    PlaceSpacingX = 3.2,
-    PlaceSpacingZ = 3.2,
+    PlaceSpacingX = 3.4,
+    PlaceSpacingZ = 3.4,
     MaxPlaceUnits = 6,
     MaxUpgrade = 0,                -- 0 = Max
     AutoPlayDelay = 0.2,
@@ -130,7 +130,7 @@ local cachedMatchSpots = nil
 local cachedWorkingUnitId = nil
 local cachedGcIds = nil
 local cachedYenLabel = nil
-local spotCursor = 1
+local blockedSpots = {}
 local lastSkipAttempt = 0
 local lastAutoPlayAttempt = 0
 local globalPlacePauseUntil = 0
@@ -980,7 +980,8 @@ local function buildUI()
         local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
         if root then
             Config.AnchorPosition = root.Position
-            cachedMatchSpots, spotCursor = nil, 1
+            cachedMatchSpots = nil
+            table.clear(blockedSpots)
             setStatus(string.format("Anchor: %.1f, %.1f, %.1f", root.Position.X, root.Position.Y, root.Position.Z))
         end
     end))
@@ -1300,10 +1301,11 @@ local function buildRectSpots()
     local sx, sz = Config.PlaceSpacingX, Config.PlaceSpacingZ
     local hz = sz * 0.5
     local offsets = {
+        -- Primary 2x3 rectangle inside the blue zone
         Vector3.new(-sx, 0, -hz), Vector3.new(0, 0, -hz), Vector3.new(sx, 0, -hz),
         Vector3.new(-sx, 0, hz),  Vector3.new(0, 0, hz),  Vector3.new(sx, 0, hz),
+        -- Safe interior fallbacks behind row 1 (never push out onto the bottom path)
         Vector3.new(-sx, 0, -hz - sz), Vector3.new(0, 0, -hz - sz), Vector3.new(sx, 0, -hz - sz),
-        Vector3.new(-sx, 0, hz + sz),  Vector3.new(0, 0, hz + sz),  Vector3.new(sx, 0, hz + sz),
     }
 
     local exclude = {}
@@ -1322,10 +1324,23 @@ local function buildRectSpots()
     local fallbackY = a.Y - 3.0
     for _, off in ipairs(offsets) do
         local p = a + off
-        local hit = Workspace:Raycast(Vector3.new(p.X, p.Y + 14, p.Z), Vector3.new(0, -50, 0), params)
+        local hit = Workspace:Raycast(Vector3.new(p.X, p.Y + 4, p.Z), Vector3.new(0, -28, 0), params)
         table.insert(spots, CFrame.new(hit and hit.Position or Vector3.new(p.X, fallbackY, p.Z)))
     end
     return spots
+end
+
+local function isSpotOccupied(spotPos, ownedModels)
+    for _, m in ipairs(ownedModels) do
+        local ok, p = pcall(function() return m:GetPivot().Position end)
+        if ok and p then
+            local dx, dz = p.X - spotPos.X, p.Z - spotPos.Z
+            if (dx * dx + dz * dz) < (2.1 * 2.1) then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function isUuid(s)
@@ -1407,64 +1422,78 @@ local function tryPlaceUnits(ownedCount)
 
     local yen, yenSrc = getPlayerYen()
     if yenSrc == "stats" and yen and yen < 300 then return false end
+    if hasNotEnoughMoneyToast() then
+        globalPlacePauseUntil = os.clock() + 1.2
+        return false
+    end
 
     if not cachedMatchSpots then cachedMatchSpots = buildRectSpots() end
     local ids = getUnitIdCandidates()
     local isRf = spawnRemote:IsA("RemoteFunction")
-    local total = #cachedMatchSpots
-    local curOwned, placedAny = ownedCount, false
+    local ownedModels = getOwnedUnitModels()
+    local curOwned, placedAny = #ownedModels, false
 
-    for i = 1, total do
+    for spotIdx, cf in ipairs(cachedMatchSpots) do
         if not isActive() or curOwned >= Config.MaxPlaceUnits then break end
-        local cy, csrc = getPlayerYen()
-        if csrc == "stats" and cy and cy < 300 then break end
-
-        local cf = cachedMatchSpots[spotCursor]
-        spotCursor = (spotCursor % total) + 1
-        local placedHere, stopAll = false, false
-
-        for _, uid in ipairs(ids) do
+        if not blockedSpots[spotIdx] and not isSpotOccupied(cf.Position, ownedModels) then
+            local cy, csrc = getPlayerYen()
+            if csrc == "stats" and cy and cy < 300 then break end
             if hasNotEnoughMoneyToast() then
-                stopAll = true
+                globalPlacePauseUntil = os.clock() + 1.2
                 break
             end
-            local ok, res = invokeOrFire(spawnRemote, uid, cf)
-            if ok and type(res) == "string" then
-                local low = string.lower(res)
-                if string.find(low, "cannot place more", 1, true) or string.find(low, "limit", 1, true) then
-                    globalPlacePauseUntil = os.clock() + 3.0
-                    stopAll = true
-                    break
-                elseif string.find(low, "money", 1, true) or string.find(low, "yen", 1, true) or string.find(low, "afford", 1, true) then
-                    stopAll = true
+
+            local placedHere, stopAll, moneyErr = false, false, false
+            for _, uid in ipairs(ids) do
+                if hasNotEnoughMoneyToast() then
+                    globalPlacePauseUntil = os.clock() + 1.2
+                    moneyErr, stopAll = true, true
                     break
                 end
-            elseif ok and res ~= false then
-                task.wait(isRf and 0.08 or 0.05)
-                local after = #getOwnedUnitModels()
-                if after > curOwned then
-                    cachedWorkingUnitId = uid
-                    curOwned = after
-                    placedAny, placedHere = true, true
-                    setStatus(string.format("Placed (%d/%d)", after, Config.MaxPlaceUnits))
-                    log("Placed %s [%d/%d]", tostring(uid), after, Config.MaxPlaceUnits)
-                    break
+                local ok, res = invokeOrFire(spawnRemote, uid, cf)
+                if ok and type(res) == "string" then
+                    local low = string.lower(res)
+                    if string.find(low, "cannot place more", 1, true) or string.find(low, "limit", 1, true) then
+                        globalPlacePauseUntil = os.clock() + 3.0
+                        stopAll = true
+                        break
+                    elseif string.find(low, "money", 1, true) or string.find(low, "yen", 1, true) or string.find(low, "afford", 1, true) then
+                        globalPlacePauseUntil = os.clock() + 1.2
+                        moneyErr, stopAll = true, true
+                        break
+                    end
+                elseif ok and res ~= false then
+                    task.wait(isRf and 0.08 or 0.05)
+                    local updated = getOwnedUnitModels()
+                    if #updated > curOwned then
+                        cachedWorkingUnitId = uid
+                        ownedModels = updated
+                        curOwned = #updated
+                        placedAny, placedHere = true, true
+                        setStatus(string.format("Placed %d (%d/%d)", spotIdx, curOwned, Config.MaxPlaceUnits))
+                        log("Placed %s at spot %d [%d/%d]", tostring(uid), spotIdx, curOwned, Config.MaxPlaceUnits)
+                        break
+                    end
+                elseif not ok and type(res) == "string" then
+                    local low = string.lower(res)
+                    if string.find(low, "cannot place more", 1, true) or string.find(low, "limit", 1, true) then
+                        globalPlacePauseUntil = os.clock() + 3.0
+                        stopAll = true
+                        break
+                    end
                 end
-            elseif not ok and type(res) == "string" then
-                local low = string.lower(res)
-                if string.find(low, "cannot place more", 1, true) or string.find(low, "limit", 1, true) then
-                    globalPlacePauseUntil = os.clock() + 3.0
-                    stopAll = true
+            end
+
+            if stopAll then break end
+            if placedHere then
+                task.wait(0.05)
+            elseif not moneyErr then
+                if cachedWorkingUnitId and (not cy or cy >= 450) and not hasNotEnoughMoneyToast() then
+                    blockedSpots[spotIdx] = true
+                elseif not cachedWorkingUnitId and spotIdx >= 3 then
                     break
                 end
             end
-        end
-
-        if stopAll then break end
-        if placedHere then
-            task.wait(0.05)
-        elseif not cachedWorkingUnitId and i >= 3 then
-            break
         end
     end
 
@@ -1680,7 +1709,7 @@ local function handleMatch()
     local voted = false
     local lastFpsSweep = 0
     cachedMatchSpots = buildRectSpots()
-    spotCursor = 1
+    table.clear(blockedSpots)
     lastAutoPlayAttempt = 0
     globalPlacePauseUntil, globalUpgradePauseUntil = 0, 0
     table.clear(maxedUnits)
@@ -1762,7 +1791,8 @@ local function handleMatch()
                 if rb then clickGuiButton(rb) end
 
                 voted = false
-                cachedMatchSpots, spotCursor, lastAutoPlayAttempt = nil, 1, 0
+                cachedMatchSpots, lastAutoPlayAttempt = nil, 0
+                table.clear(blockedSpots)
                 globalPlacePauseUntil, globalUpgradePauseUntil = 0, 0
                 table.clear(maxedUnits); table.clear(failedUpgradeYen); table.clear(unitRetryAfter)
 
