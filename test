@@ -1621,6 +1621,66 @@ local function handleLobby()
     end
 end
 
+local function hasClickAnywhereOverlay()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and isGuiVisible(d) and d ~= screenGui then
+            local t = normalizeText(d.Text)
+            if string.find(t, "nhấp vào bất kỳ", 1, true)
+                or string.find(t, "nhap vao bat ky", 1, true)
+                or string.find(t, "click anywhere", 1, true)
+                or string.find(t, "tap anywhere", 1, true)
+                or string.find(t, "bất kỳ nơi nào để tiếp tục", 1, true) then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function dismissClickAnywhereOverlay()
+    local target = hasClickAnywhereOverlay()
+    if not target then return false end
+
+    local btn = target:IsA("GuiButton") and target or target:FindFirstAncestorWhichIsA("GuiButton")
+    if btn and isGuiVisible(btn) then
+        clickGuiButton(btn)
+    end
+
+    -- Also click any large overlay GuiButton covering the screen
+    local cam = Workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        for _, inst in ipairs(pg:GetDescendants()) do
+            if inst:IsA("GuiButton") and isGuiVisible(inst) then
+                local sz = inst.AbsoluteSize
+                if sz.X >= vp.X * 0.55 and sz.Y >= vp.Y * 0.55 then
+                    clickGuiButton(inst)
+                end
+            end
+        end
+    end
+
+    -- Synthetic tap/click on lower-center viewport
+    pcall(function()
+        local cx = vp.X * 0.5
+        local cy = vp.Y * 0.72
+        if VirtualInputManager then
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+            task.wait(0.04)
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+        end
+        if VirtualUser then
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton1(Vector2.new(cx, cy))
+        end
+    end)
+
+    return true
+end
+
 local function isResultsVisible()
     local dataFolder = Workspace:FindFirstChild("_DATA")
     if dataFolder then
@@ -1628,6 +1688,10 @@ local function isResultsVisible()
         if finished and finished:IsA("BoolValue") and finished.Value then
             return true
         end
+    end
+
+    if hasClickAnywhereOverlay() then
+        return true
     end
 
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -2340,9 +2404,9 @@ local function handleMatch()
             task.wait(0.15)
             if not isActive() then break end
 
-            -- Step A: Click through "Tiếp theo" / "Next" summary pages first
+            -- Step A: Click through "Tiếp theo" / "Next" and "(Nhấp vào bất kỳ nơi nào để tiếp tục)" drop screens
             if Config.OnMatchEnd == "Replay" or Config.OnMatchEnd == "Lobby" then
-                local nextDeadline = os.clock() + 4.5
+                local nextDeadline = os.clock() + 8.0
                 while isActive() and not isInLobby() and os.clock() < nextDeadline do
                     local actionReady = findVisibleButton(function(_, _, texts)
                         return buttonMatchesExact(
@@ -2355,15 +2419,21 @@ local function handleMatch()
                         break
                     end
 
-                    local nextBtn = findVisibleButton(function(_, _, texts)
-                        return buttonMatchesExact(texts, "tiếp theo", "tiep theo", "next")
-                    end)
-                    if nextBtn then
-                        setStatus("Results: clicking 'Tiếp theo'...")
-                        clickGuiButton(nextBtn)
-                        task.wait(0.35)
+                    if hasClickAnywhereOverlay() then
+                        setStatus("Results: dismissing reward popup...")
+                        dismissClickAnywhereOverlay()
+                        task.wait(0.3)
                     else
-                        break
+                        local nextBtn = findVisibleButton(function(_, _, texts)
+                            return buttonMatchesExact(texts, "tiếp theo", "tiep theo", "next")
+                        end)
+                        if nextBtn then
+                            setStatus("Results: clicking 'Tiếp theo'...")
+                            clickGuiButton(nextBtn)
+                            task.wait(0.3)
+                        else
+                            task.wait(0.2)
+                        end
                     end
                 end
             end
@@ -2401,20 +2471,24 @@ local function handleMatch()
                     if not isResultsVisible() then
                         break
                     end
-                    local stillNext = findVisibleButton(function(_, _, texts)
-                        return buttonMatchesExact(texts, "tiếp theo", "tiep theo", "next")
-                    end)
-                    if stillNext then
-                        clickGuiButton(stillNext)
+                    if hasClickAnywhereOverlay() then
+                        dismissClickAnywhereOverlay()
                     else
-                        local stillReplay = findVisibleButton(function(_, _, texts)
-                            return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep")
+                        local stillNext = findVisibleButton(function(_, _, texts)
+                            return buttonMatchesExact(texts, "tiếp theo", "tiep theo", "next")
                         end)
-                        if stillReplay then
-                            clickGuiButton(stillReplay)
+                        if stillNext then
+                            clickGuiButton(stillNext)
+                        else
+                            local stillReplay = findVisibleButton(function(_, _, texts)
+                                return buttonMatchesExact(texts, "replay", "chơi lại", "choi lai", "chơi tiếp", "choi tiep")
+                            end)
+                            if stillReplay then
+                                clickGuiButton(stillReplay)
+                            end
                         end
                     end
-                    task.wait(0.45)
+                    task.wait(0.35)
                 end
 
                 if isActive() and not isInLobby() then
