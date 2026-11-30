@@ -522,13 +522,10 @@ local function optimizeObjectForFPS(inst)
             if lname == "_units" or lname == "units" then
                 return
             end
-            local owner = inst:FindFirstChild("Owner")
             if isOwnedUnitModel(inst) or inst:FindFirstChild("_stats") then
                 return
             end
             local hasNpc = inst:FindFirstChildOfClass("Humanoid") or inst:FindFirstChildOfClass("AnimationController")
-            local isPlayerOwned = owner and owner.Value == LocalPlayer
-            if not isPlayerOwned and (hasNpc or inst.Parent == Workspace) then
             if hasNpc or inst.Parent == Workspace then
                 pcall(function() inst:Destroy() end)
                 return
@@ -610,7 +607,6 @@ local function setSuperBoostFPS(enabled)
         if #fpsConnections == 0 then
             table.insert(fpsConnections, Workspace.DescendantAdded:Connect(function(inst)
                 if Config.SuperBoostFPS then
-                    task.defer(optimizeObjectForFPS, inst)
                     if inst:IsA("Model") then
                         -- Give _stats / Owner a brief moment to replicate before deciding
                         task.delay(0.25, optimizeObjectForFPS, inst)
@@ -888,6 +884,7 @@ local function buildUI()
 
     local gui = Instance.new("ScreenGui")
     gui.Name = "AA_AutoMatchUI"
+    gui.DisplayOrder = 999999
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -1820,8 +1817,10 @@ local function trySkipWave()
                 or string.find(t, "chuyển đợt", 1, true) then
                 return true
             end
-            if string.find(t, "^yes%f[^%a]") or string.find(t, "^có%f[^%a]") or string.find(t, "^co%f[^%a]")
-                or t == "yes" or t == "có" or t == "co" then
+            if t == "yes" or t == "có" or t == "co"
+                or string.match(t, "^yes[%s%(%[]")
+                or string.match(t, "^có[%s%(%[]")
+                or string.match(t, "^co[%s%(%[]") then
                 local anc = btn.Parent
                 while anc and anc:IsA("GuiObject") do
                     for _, d in ipairs(anc:GetDescendants()) do
@@ -1857,32 +1856,6 @@ local function getFirstEndpoint(candidates)
         if r then return r end
     end
     return nil
-end
-
-local function isOwnedUnitModel(model)
-    if not model or not model:IsA("Model") then return false end
-    local owner = model:FindFirstChild("Owner")
-    if owner and owner:IsA("ObjectValue") and owner.Value == LocalPlayer then
-        return true
-    end
-    if owner and owner:IsA("StringValue") and owner.Value == LocalPlayer.Name then
-        return true
-    end
-    local stats = model:FindFirstChild("_stats")
-    if stats then
-        local pVal = stats:FindFirstChild("player") or stats:FindFirstChild("Player") or stats:FindFirstChild("owner")
-        if pVal and pVal:IsA("ObjectValue") and pVal.Value == LocalPlayer then
-            return true
-        end
-        if pVal and pVal:IsA("StringValue") and pVal.Value == LocalPlayer.Name then
-            return true
-        end
-    end
-    local attrOwner = model:GetAttribute("Owner") or model:GetAttribute("Player")
-    if attrOwner == LocalPlayer.Name or attrOwner == LocalPlayer.UserId then
-        return true
-    end
-    return false
 end
 
 local function getOwnedUnitModels()
@@ -1997,6 +1970,7 @@ local function getPlayerYen()
         local spawnGui = pg:FindFirstChild("spawn_units") or pg
         for _, d in ipairs(spawnGui:GetDescendants()) do
             if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
+            if d:IsA("TextLabel") and isGuiVisible(d) and not d:FindFirstAncestorWhichIsA("GuiButton") then
                 local lname = string.lower(d.Name)
                 local pname = d.Parent and string.lower(d.Parent.Name) or ""
                 local isMoneyNamed = string.find(lname, "money", 1, true)
@@ -2026,6 +2000,7 @@ local function hasNotEnoughMoneyToast()
     if not pg then return false end
     for _, d in ipairs(pg:GetDescendants()) do
         if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
+        if d:IsA("TextLabel") and isGuiVisible(d) and d.TextTransparency < 0.9 then
             local t = normalizeText(d.Text)
             if string.find(t, "not enough money", 1, true) or string.find(t, "không đủ tiền", 1, true) then
                 return true
@@ -2204,6 +2179,7 @@ local function hasPlacementCapToast()
     if not pg then return false end
     for _, d in ipairs(pg:GetDescendants()) do
         if d:IsA("TextLabel") and d.Visible and d ~= screenGui then
+        if d:IsA("TextLabel") and isGuiVisible(d) and d.TextTransparency < 0.9 then
             local t = normalizeText(d.Text)
             if string.find(t, "cannot place more", 1, true)
                 or string.find(t, "max units", 1, true)
@@ -2222,6 +2198,7 @@ local function tryPlaceAroundAnchor(ownedCount)
 
     local now = os.clock()
     if now < globalPlacePauseUntil then
+    if ownedCount > 0 and now < globalPlacePauseUntil then
         return false
     end
     if hasPlacementCapToast() then
@@ -2262,7 +2239,6 @@ local function tryPlaceAroundAnchor(ownedCount)
         spotCursor = (spotCursor % totalSpots) + 1
 
         local placedHere = false
-        local stopForMoney = false
         local stopLoop = false
 
         for _, uid in ipairs(unitIds) do
@@ -2283,7 +2259,6 @@ local function tryPlaceAroundAnchor(ownedCount)
                 end
             elseif type(res) == "string" then
                 local low = string.lower(res)
-                if string.find(low, "money", 1, true)
                 if string.find(low, "cannot place more", 1, true)
                     or string.find(low, "more than", 1, true)
                     or string.find(low, "limit", 1, true) then
@@ -2294,16 +2269,16 @@ local function tryPlaceAroundAnchor(ownedCount)
                     or string.find(low, "yen", 1, true)
                     or string.find(low, "cash", 1, true)
                     or string.find(low, "afford", 1, true) then
-                    stopForMoney = true
                     stopLoop = true
                     break
                 end
             end
         end
 
-        if stopForMoney then
         if stopLoop or hasPlacementCapToast() then
             if hasPlacementCapToast() then
+        if stopLoop or (currentOwned > 0 and hasPlacementCapToast()) then
+            if currentOwned > 0 and hasPlacementCapToast() then
                 globalPlacePauseUntil = os.clock() + 2.5
             end
             break
@@ -2617,7 +2592,19 @@ local function handleMatch()
     end
 end
 
-buildUI()
+log("Booting UI...")
+local uiOk, uiErr = xpcall(buildUI, debug and debug.traceback or tostring)
+if not uiOk then
+    warn("[AA-AutoMatch] buildUI failed:", uiErr)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "AA Auto Match Error",
+            Text = tostring(uiErr),
+            Duration = 8,
+        })
+    end)
+    return
+end
 if Config.SuperBoostFPS then
     setSuperBoostFPS(true)
 end
