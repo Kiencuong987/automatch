@@ -1,9 +1,9 @@
 -- d:\tool reg roblox\auto_redeem_codes.lua
--- Anime Adventures Auto Redeem All Codes — Dual-Engine (Remote + UI Fallback, PC + Mobile)
+-- Anime Adventures Auto Redeem Codes + Auto Claim Battlepass & Level Milestones (PC + Mobile)
 -- Runtime: Roblox Luau (Client Environment)
--- Features: Auto-Discovers `endpoints.client_to_server.redeem_code` Remote + UI Fallback,
---           Rate-Limit Backoff, Per-Account Redeemed Cache, Optional Remote URL Fetch,
---           Mobile+PC Draggable HUD with Live Progress & In-Game Paste Box for New Codes.
+-- Features: Dual-Engine Code Redeemer (Remote + UI Fallback), Auto Claim Battlepass (Remote + UI),
+--           Auto Claim Level Milestones (Remote + ScrollingFrame UI, Skips Claimed/Locked),
+--           Purchase-Safe Button Guards, Per-Account Cache & Mobile+PC Draggable HUD.
 
 -- Clean up previous instance if re-executed
 if _G.AutoRedeemCodes and type(_G.AutoRedeemCodes.Destroy) == "function" then
@@ -36,8 +36,12 @@ local fnDelFile        = (type(delfile) == "function" and delfile) or nil
 
 --// Configuration
 local CONFIG = {
-    AutoStart           = true,  -- Start redeeming immediately when executed
-    DelayBetweenCodes   = 0.85,  -- Seconds between redemptions (avoids server throttle)
+    AutoStart           = true,  -- Start redeeming & claiming immediately when executed
+    AutoClaimBattlepass = true,  -- Include Battlepass claim in AutoStart / RUN ALL
+    AutoClaimMilestones = true,  -- Include Level Milestones claim in AutoStart / RUN ALL
+    DelayBetweenCodes   = 0.85,  -- Seconds between code redemptions (avoids server throttle)
+    ClaimDelay          = 0.25,  -- Seconds between Battlepass / Milestone claims
+    MaxMilestoneLevel   = 250,   -- Upper cap when probing milestone levels via remote
     RateLimitBackoff    = 2.0,   -- Extra wait if server says "too fast / cooldown"
     SkipAlreadyRedeemed = true,  -- Skip codes cached as redeemed/expired for this account
     PreferredMode       = "Auto",-- "Auto" (Remote then UI) | "Remote" | "UI"
@@ -82,14 +86,16 @@ local redeemedCache  = {} -- [UPPER_CODE] = status string
 local customCodes    = {}
 
 local stats = {
-    Current   = 0,
-    Total     = 0,
-    Redeemed  = 0,
-    Skipped   = 0,
-    Failed    = 0,
-    LastCode  = "-",
-    LastMsg   = "Ready",
-    Engine    = "Detecting...",
+    Current     = 0,
+    Total       = 0,
+    Redeemed    = 0,
+    Skipped     = 0,
+    Failed      = 0,
+    BpClaimed   = 0,
+    MsClaimed   = 0,
+    LastCode    = "-",
+    LastMsg     = "Ready",
+    Engine      = "Detecting...",
 }
 
 local function trackConn(conn)
@@ -431,17 +437,520 @@ end
 local function refreshHud()
     if hudRefs.Status then
         hudRefs.Status.Text = string.format(
-            "%s (%d/%d)\nOK:%d | Skip:%d | Fail:%d | %s",
+            "%s (%d/%d)\nCode:%d | BP:%d | Lvl:%d | %s",
             stats.LastMsg, stats.Current, stats.Total,
-            stats.Redeemed, stats.Skipped, stats.Failed, stats.Engine
+            stats.Redeemed, stats.BpClaimed, stats.MsClaimed, stats.Engine
         )
     end
-    if hudRefs.RunBtn then
-        hudRefs.RunBtn.Text = isRunning and "RUNNING..." or "REDEEM ALL"
-        hudRefs.RunBtn.BackgroundColor3 = isRunning
+    if hudRefs.RunAllBtn then
+        hudRefs.RunAllBtn.Text = isRunning and "RUNNING..." or "RUN ALL"
+        hudRefs.RunAllBtn.BackgroundColor3 = isRunning
             and Color3.fromRGB(185, 120, 24)
-            or Color3.fromRGB(22, 148, 102)
+            or Color3.fromRGB(14, 140, 185)
     end
+end
+
+--// Shared Safe-Claim Helpers (Strictly blocks Robux/Purchase/Skip buttons)
+local UNSAFE_CLAIM_WORDS = {
+    "buy", "purchase", "robux", "r$", "skip", "premium", "gift",
+    "unlock", "shop", "store", "gems", "gamepass", "vip", "bundle",
+}
+
+local function textContainsAny(text, list)
+    for i = 1, #list do
+        if string.find(text, list[i], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function getGuiCombinedText(guiObj)
+    local parts = {}
+    if (guiObj:IsA("TextButton") or guiObj:IsA("TextLabel")) and guiObj.Text ~= "" then
+        parts[#parts + 1] = normalizeText(guiObj.Text)
+    end
+    for _, d in ipairs(guiObj:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and d.Text ~= "" then
+            parts[#parts + 1] = normalizeText(d.Text)
+        end
+    end
+    return table.concat(parts, " ")
+end
+
+local function isSafeClaimButton(btn)
+    if not btn or not btn:IsA("GuiButton") or not btn.Parent then return false end
+    local nameLower = string.lower(btn.Name)
+    if textContainsAny(nameLower, UNSAFE_CLAIM_WORDS) then return false end
+    if string.find(nameLower, "close", 1, true) or nameLower == "x" then return false end
+
+    local combined = getGuiCombinedText(btn)
+    if textContainsAny(combined, UNSAFE_CLAIM_WORDS) then return false end
+    if string.find(combined, "claimed", 1, true) or string.find(combined, "locked", 1, true) then
+        return false
+    end
+    return true
+end
+
+local function screenGuiHasText(sg, needle)
+    for _, d in ipairs(sg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and isEffectivelyVisible(d) then
+            if string.find(normalizeText(d.Text), needle, 1, true) then
+                return true, d
+            end
+        end
+    end
+    return false, nil
+end
+
+local function fireButtonSignalsOnly(btn)
+    if not btn or not btn.Parent then return false end
+    local fired = false
+    if fnGetConnections then
+        for _, sig in ipairs({ btn.MouseButton1Click, btn.Activated }) do
+            local ok, conns = pcall(fnGetConnections, sig)
+            if ok and type(conns) == "table" and #conns > 0 then
+                for _, c in ipairs(conns) do
+                    if type(c.Fire) == "function" then
+                        if pcall(c.Fire, c) then fired = true end
+                    elseif type(c.Function) == "function" then
+                        if pcall(c.Function) then fired = true end
+                    end
+                end
+                if fired then return true end
+            end
+        end
+    end
+    if fnFireSignal then
+        if pcall(fnFireSignal, btn.MouseButton1Click) then return true end
+        if pcall(fnFireSignal, btn.Activated) then return true end
+    end
+    return false
+end
+
+local function scrollIntoViewAndClick(btn)
+    -- Prefer signal fire first (works even when card is scrolled outside ScrollingFrame viewport)
+    if fireButtonSignalsOnly(btn) then
+        return true
+    end
+
+    -- Fallback: scroll enclosing ScrollingFrame so button is visible, then tap via VirtualInputManager
+    local scroller = btn:FindFirstAncestorOfClass("ScrollingFrame")
+    if scroller then
+        pcall(function()
+            local offsetY = (btn.AbsolutePosition.Y - scroller.AbsolutePosition.Y) + scroller.CanvasPosition.Y
+            scroller.CanvasPosition = Vector2.new(scroller.CanvasPosition.X, math.max(0, offsetY - 24))
+        end)
+        task.wait(0.08)
+    end
+    return clickButtonSafe(btn)
+end
+
+--// Engine C: Auto Claim Battlepass (Remote + UI Fallback)
+local cachedBpRemote = nil
+
+local function findBattlepassRemote()
+    if cachedBpRemote and cachedBpRemote.Parent then
+        return cachedBpRemote
+    end
+
+    local endpoints = ReplicatedStorage:FindFirstChild("endpoints")
+    if endpoints then
+        local c2s = endpoints:FindFirstChild("client_to_server")
+        if c2s then
+            for _, name in ipairs({
+                "claim_battlepass_rewards",
+                "claim_battlepass",
+                "claim_bp_rewards",
+                "battlepass_claim",
+                "claim_all_battlepass",
+            }) do
+                local r = c2s:FindFirstChild(name)
+                if r and (r:IsA("RemoteFunction") or r:IsA("RemoteEvent")) then
+                    cachedBpRemote = r
+                    return r
+                end
+            end
+        end
+    end
+
+    local best, bestScore = nil, 0
+    for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+        if desc:IsA("RemoteFunction") or desc:IsA("RemoteEvent") then
+            local lower = string.lower(desc.Name)
+            if not textContainsAny(lower, UNSAFE_CLAIM_WORDS) then
+                local hasBp = string.find(lower, "battlepass", 1, true)
+                    or string.find(lower, "battle_pass", 1, true)
+                    or string.find(lower, "_bp", 1, true)
+                local hasClaim = string.find(lower, "claim", 1, true) or string.find(lower, "collect", 1, true)
+                if hasBp and hasClaim then
+                    local score = string.find(lower, "reward", 1, true) and 100 or 85
+                    if desc:IsA("RemoteFunction") then score += 5 end
+                    if score > bestScore then
+                        bestScore = score
+                        best = desc
+                    end
+                end
+            end
+        end
+    end
+
+    cachedBpRemote = best
+    return best
+end
+
+local function findBattlepassWindow()
+    if not PlayerGui then return nil end
+    for _, sg in ipairs(PlayerGui:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
+            local ok1 = screenGuiHasText(sg, "battlepass") or screenGuiHasText(sg, "battle pass")
+            local ok2 = screenGuiHasText(sg, "tier") or screenGuiHasText(sg, "claim all") or screenGuiHasText(sg, "free pass")
+            if ok1 and ok2 then
+                return sg
+            end
+        end
+    end
+    return nil
+end
+
+local function openBattlepassSidebar()
+    if not PlayerGui then return false end
+    for _, sg in ipairs(PlayerGui:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
+            for _, desc in ipairs(sg:GetDescendants()) do
+                if (desc:IsA("TextButton") or desc:IsA("TextLabel")) and isEffectivelyVisible(desc) then
+                    local t = normalizeText(desc.Text)
+                    if t == "battlepass" or t == "battle pass" then
+                        local btn = desc:IsA("GuiButton") and desc or desc:FindFirstAncestorWhichIsA("GuiButton")
+                        if btn and isEffectivelyVisible(btn) then
+                            clickButtonSafe(btn)
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function claimBattlepassTask(myToken)
+    stats.LastMsg = "BP: Checking..."
+    refreshHud()
+
+    local claimed = 0
+    local remote = (CONFIG.PreferredMode ~= "UI") and findBattlepassRemote() or nil
+
+    if remote then
+        stats.Engine = "Remote:" .. remote.Name
+        stats.LastMsg = "BP: Remote claim..."
+        refreshHud()
+        if remote:IsA("RemoteFunction") then
+            local ok, r1, r2 = pcall(function() return remote:InvokeServer() end)
+            if ok then
+                local st = classifyResponse(r1, r2)
+                if st == "OK" or st == "SENT" then
+                    claimed += 1
+                end
+            end
+        elseif remote:IsA("RemoteEvent") then
+            if pcall(function() remote:FireServer() end) then
+                claimed += 1
+            end
+        end
+    end
+
+    -- UI pass (runs if no remote found, or if Battlepass panel is already open)
+    if CONFIG.PreferredMode ~= "Remote" then
+        local bpGui = findBattlepassWindow()
+        local openedByUs = false
+        if not bpGui and not remote then
+            if openBattlepassSidebar() then
+                openedByUs = true
+                task.wait(0.65)
+                bpGui = findBattlepassWindow()
+            end
+        end
+
+        if bpGui then
+            stats.Engine = remote and ("Remote+UI") or "UI:Battlepass"
+            local claimAllBtns = {}
+            local singleClaimBtns = {}
+
+            for _, desc in ipairs(bpGui:GetDescendants()) do
+                if desc:IsA("GuiButton") and desc.Visible and isSafeClaimButton(desc) then
+                    local t = getGuiCombinedText(desc)
+                    if t == "claim all" or t == "claim rewards" or t == "collect all" then
+                        claimAllBtns[#claimAllBtns + 1] = desc
+                    elseif t == "claim" or t == "claim!" or t == "claim reward" or t == "collect" then
+                        singleClaimBtns[#singleClaimBtns + 1] = desc
+                    end
+                end
+            end
+
+            local targets = (#claimAllBtns > 0) and claimAllBtns or singleClaimBtns
+            for i = 1, #targets do
+                if not isAlive or not isRunning or myToken ~= runToken then return claimed end
+                stats.LastMsg = string.format("BP: Claim %d/%d", i, #targets)
+                refreshHud()
+                if scrollIntoViewAndClick(targets[i]) then
+                    claimed += 1
+                end
+                task.wait(CONFIG.ClaimDelay)
+            end
+
+            -- Close Battlepass panel cleanly if we opened it
+            if openedByUs then
+                for _, desc in ipairs(bpGui:GetDescendants()) do
+                    if desc:IsA("GuiButton") and isEffectivelyVisible(desc) then
+                        local nm = string.lower(desc.Name)
+                        local t  = getGuiCombinedText(desc)
+                        if nm == "close" or nm == "x" or string.find(nm, "close", 1, true) or t == "x" then
+                            clickButtonSafe(desc)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    stats.BpClaimed += claimed
+    stats.LastMsg = (claimed > 0) and ("BP OK (" .. claimed .. ")") or "BP: Up to date"
+    refreshHud()
+    return claimed
+end
+
+--// Engine D: Auto Claim Level Milestones (Remote + ScrollingFrame UI)
+local cachedMsRemote = nil
+
+local function findMilestoneRemote()
+    if cachedMsRemote and cachedMsRemote.Parent then
+        return cachedMsRemote
+    end
+
+    local endpoints = ReplicatedStorage:FindFirstChild("endpoints")
+    if endpoints then
+        local c2s = endpoints:FindFirstChild("client_to_server")
+        if c2s then
+            for _, name in ipairs({
+                "claim_level_milestone",
+                "claim_level_milestones",
+                "claim_milestone",
+                "claim_milestones",
+                "level_milestone",
+            }) do
+                local r = c2s:FindFirstChild(name)
+                if r and (r:IsA("RemoteFunction") or r:IsA("RemoteEvent")) then
+                    cachedMsRemote = r
+                    return r
+                end
+            end
+        end
+    end
+
+    local best, bestScore = nil, 0
+    for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+        if desc:IsA("RemoteFunction") or desc:IsA("RemoteEvent") then
+            local lower = string.lower(desc.Name)
+            if not textContainsAny(lower, UNSAFE_CLAIM_WORDS) and string.find(lower, "milestone", 1, true) then
+                local score = string.find(lower, "claim", 1, true) and 100 or 80
+                if string.find(lower, "level", 1, true) then score += 10 end
+                if desc:IsA("RemoteFunction") then score += 5 end
+                if score > bestScore then
+                    bestScore = score
+                    best = desc
+                end
+            end
+        end
+    end
+
+    cachedMsRemote = best
+    return best
+end
+
+local function findLevelMilestonesWindow()
+    if not PlayerGui then return nil, nil end
+    for _, sg in ipairs(PlayerGui:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
+            local ok1, lbl = screenGuiHasText(sg, "level milestones")
+            if not ok1 then
+                ok1, lbl = screenGuiHasText(sg, "current player level")
+            end
+            if ok1 then
+                return sg, lbl
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function getDetectedPlayerLevel(msGui)
+    -- 1. Exact read from visible "Current Player Level: 103" label if window is open
+    if msGui then
+        for _, d in ipairs(msGui:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Visible then
+                local lvl = string.match(normalizeText(d.Text), "current player level:%s*(%d+)")
+                if lvl then return tonumber(lvl) end
+            end
+        end
+    end
+
+    -- 2. Standard Anime Adventures player stats (`LocalPlayer._stats.level`)
+    local statsFolder = LocalPlayer:FindFirstChild("_stats") or LocalPlayer:FindFirstChild("leaderstats")
+    if statsFolder then
+        local lvlObj = statsFolder:FindFirstChild("level")
+            or statsFolder:FindFirstChild("Level")
+            or statsFolder:FindFirstChild("Lvl")
+        if lvlObj and lvlObj:IsA("ValueBase") and tonumber(lvlObj.Value) then
+            return tonumber(lvlObj.Value)
+        end
+    end
+
+    -- 3. Player attribute fallback
+    local attrLvl = LocalPlayer:GetAttribute("Level") or LocalPlayer:GetAttribute("level")
+    if tonumber(attrLvl) then return tonumber(attrLvl) end
+
+    return nil
+end
+
+local function claimLevelMilestonesTask(myToken)
+    stats.LastMsg = "Milestones: Checking..."
+    refreshHud()
+
+    local claimed = 0
+    local msGui, msTitleLbl = findLevelMilestonesWindow()
+    local playerLevel = getDetectedPlayerLevel(msGui) or 120
+    local maxTargetLevel = math.min(playerLevel, CONFIG.MaxMilestoneLevel)
+
+    -- Pass 1: Direct UI claim when "Level Milestones!" window is open (exact & skips "Claimed!" cards)
+    if msGui and CONFIG.PreferredMode ~= "Remote" then
+        stats.Engine = "UI:Milestones"
+        local panel = msTitleLbl and msTitleLbl.Parent or msGui
+        while panel and panel.Parent and panel.Parent ~= msGui and panel:IsA("GuiObject") and panel.AbsoluteSize.Y < 200 do
+            panel = panel.Parent
+        end
+
+        local scroller = panel:FindFirstChildWhichIsA("ScrollingFrame", true) or msGui:FindFirstChildWhichIsA("ScrollingFrame", true)
+        local searchRoot = scroller or panel
+
+        local candidateBtns = {}
+        local seenBtn = {}
+
+        -- Check each card / button inside the Level Milestones list
+        for _, desc in ipairs(searchRoot:GetDescendants()) do
+            if desc:IsA("GuiButton") and desc.Visible and not seenBtn[desc] and isSafeClaimButton(desc) then
+                -- Inspect button + its parent card for "Claimed!" / "Locked" / "Level N"
+                local card = desc.Parent
+                local cardText = (card and card:IsA("GuiObject") and card ~= scroller)
+                    and getGuiCombinedText(card)
+                    or getGuiCombinedText(desc)
+                local btnText = getGuiCombinedText(desc)
+
+                local isClaimedOrLocked = string.find(cardText, "claimed", 1, true) ~= nil
+                    or string.find(cardText, "locked", 1, true) ~= nil
+
+                if not isClaimedOrLocked then
+                    local isExplicitClaim = btnText == "claim" or btnText == "claim!" or btnText == "claim reward" or btnText == "claim all"
+                    local lvlNum = tonumber(string.match(cardText, "level%s*(%d+)"))
+                    local isEligibleLevelCard = (lvlNum ~= nil and lvlNum <= playerLevel)
+
+                    if isExplicitClaim or isEligibleLevelCard then
+                        seenBtn[desc] = true
+                        candidateBtns[#candidateBtns + 1] = { btn = desc, lvl = lvlNum or 0 }
+                    end
+                end
+            end
+        end
+
+        table.sort(candidateBtns, function(a, b) return a.lvl < b.lvl end)
+
+        for i = 1, #candidateBtns do
+            if not isAlive or not isRunning or myToken ~= runToken then return claimed end
+            local item = candidateBtns[i]
+            stats.LastMsg = (item.lvl > 0)
+                and string.format("Milestone Lvl %d (%d/%d)", item.lvl, i, #candidateBtns)
+                or string.format("Milestone %d/%d", i, #candidateBtns)
+            refreshHud()
+
+            if scrollIntoViewAndClick(item.btn) then
+                claimed += 1
+            end
+            task.wait(CONFIG.ClaimDelay)
+        end
+    end
+
+    -- Pass 2: Direct Remote claim (works anywhere in Lobby, even without opening the Milestones booth!)
+    local remote = (CONFIG.PreferredMode ~= "UI") and findMilestoneRemote() or nil
+    if remote and claimed == 0 then
+        stats.Engine = "Remote:" .. remote.Name
+        local lowerName = string.lower(remote.Name)
+
+        -- Try bulk call first if plural/claim-all remote
+        if string.find(lowerName, "milestones", 1, true) or string.find(lowerName, "all", 1, true) then
+            stats.LastMsg = "Milestones: Bulk remote..."
+            refreshHud()
+            if remote:IsA("RemoteFunction") then
+                local ok, r1, r2 = pcall(function() return remote:InvokeServer() end)
+                if ok then
+                    local st = classifyResponse(r1, r2)
+                    if st == "OK" or st == "SENT" then claimed += 1 end
+                end
+            elseif remote:IsA("RemoteEvent") then
+                if pcall(function() remote:FireServer() end) then claimed += 1 end
+            end
+        end
+
+        -- Probe milestone levels (5, 10, 15, ... up to playerLevel)
+        local step = 5
+        local totalSteps = math.floor(maxTargetLevel / step)
+        for idx = 1, totalSteps do
+            if not isAlive or not isRunning or myToken ~= runToken then return claimed end
+            local lvl = idx * step
+            stats.Current = idx
+            stats.Total   = totalSteps
+            stats.LastMsg = string.format("Milestone Lvl %d", lvl)
+            refreshHud()
+
+            local okCall = false
+            if remote:IsA("RemoteFunction") then
+                local ok, r1, r2 = pcall(function() return remote:InvokeServer(lvl) end)
+                if ok then
+                    local st = classifyResponse(r1, r2)
+                    if st == "OK" then
+                        claimed += 1
+                        okCall = true
+                    elseif st == "RATELIMIT" then
+                        task.wait(CONFIG.RateLimitBackoff)
+                    end
+                end
+                -- Some AA builds key milestones by string id ("level_milestone_5")
+                if not okCall then
+                    local ok2, r1b, r2b = pcall(function() return remote:InvokeServer("level_milestone_" .. tostring(lvl)) end)
+                    if ok2 and classifyResponse(r1b, r2b) == "OK" then
+                        claimed += 1
+                    end
+                end
+            elseif remote:IsA("RemoteEvent") then
+                if pcall(function() remote:FireServer(lvl) end) then
+                    claimed += 1
+                end
+            end
+
+            task.wait(CONFIG.ClaimDelay)
+        end
+    end
+
+    stats.MsClaimed += claimed
+    if claimed > 0 then
+        stats.LastMsg = "Milestones OK (" .. claimed .. ")"
+    elseif not msGui and not remote then
+        stats.LastMsg = "Open Milestones UI!"
+    else
+        stats.LastMsg = "Milestones: Up to date"
+    end
+    refreshHud()
+    return claimed
 end
 
 --// Core Batch Runner
@@ -468,12 +977,7 @@ local function redeemSingleCode(code)
     return "ERROR", "Redeem remote not found"
 end
 
-local function runRedeemAll(extraCodes)
-    runToken += 1
-    local myToken = runToken
-    isRunning = true
-
-    -- Pull any codes pasted inside the HUD box
+local function runCodesOnlyTask(myToken, extraCodes)
     local pastedCodes = {}
     if hudRefs.CodeBox and hudRefs.CodeBox.Text ~= "" then
         pastedCodes = parseCodesFromText(hudRefs.CodeBox.Text)
@@ -493,77 +997,119 @@ local function runRedeemAll(extraCodes)
     stats.Redeemed = 0
     stats.Skipped  = 0
     stats.Failed   = 0
-    stats.LastMsg  = "Starting..."
+    stats.LastMsg  = "Codes: Starting..."
+    refreshHud()
+
+    local remote = findRedeemRemote()
+    stats.Engine = remote and ("Remote:" .. remote.Name) or "UI Fallback"
+    refreshHud()
+
+    for i = 1, #codes do
+        if not isAlive or not isRunning or myToken ~= runToken then
+            return false
+        end
+
+        local code = codes[i]
+        local key  = string.upper(code)
+        stats.Current  = i
+        stats.LastCode = code
+
+        if CONFIG.SkipAlreadyRedeemed and redeemedCache[key] then
+            stats.Skipped += 1
+            stats.LastMsg = "Skip: " .. code
+            refreshHud()
+        else
+            stats.LastMsg = "Try: " .. code
+            refreshHud()
+
+            local status = redeemSingleCode(code)
+            if status == "OK" or status == "SENT" then
+                stats.Redeemed += 1
+                redeemedCache[key] = status
+                saveCache()
+                stats.LastMsg = "OK: " .. code
+            elseif status == "ALREADY" then
+                stats.Skipped += 1
+                redeemedCache[key] = "ALREADY"
+                saveCache()
+                stats.LastMsg = "Used: " .. code
+            elseif status == "EXPIRED" then
+                stats.Failed += 1
+                redeemedCache[key] = "EXPIRED"
+                saveCache()
+                stats.LastMsg = "Expired: " .. code
+            elseif status == "NO_UI" then
+                stats.Failed += 1
+                stats.LastMsg = "Open Codes UI!"
+                refreshHud()
+                break
+            else
+                stats.Failed += 1
+                stats.LastMsg = "Err: " .. code
+            end
+
+            refreshHud()
+            if i < #codes then
+                task.wait(CONFIG.DelayBetweenCodes)
+            end
+        end
+    end
+
+    return true
+end
+
+local function launchTask(fn)
+    runToken += 1
+    local myToken = runToken
+    isRunning = true
     refreshHud()
 
     task.spawn(function()
-        local remote = findRedeemRemote()
-        stats.Engine = remote and ("Remote:" .. remote.Name) or "UI Fallback"
-        refreshHud()
-
-        for i = 1, #codes do
-            if not isAlive or not isRunning or myToken ~= runToken then
-                stats.LastMsg = "Stopped"
-                isRunning = false
-                refreshHud()
-                return
-            end
-
-            local code = codes[i]
-            local key  = string.upper(code)
-            stats.Current  = i
-            stats.LastCode = code
-
-            if CONFIG.SkipAlreadyRedeemed and redeemedCache[key] then
-                stats.Skipped += 1
-                stats.LastMsg = "Skip: " .. code
-                refreshHud()
-            else
-                stats.LastMsg = "Try: " .. code
-                refreshHud()
-
-                local status, detail = redeemSingleCode(code)
-                if status == "OK" or status == "SENT" then
-                    stats.Redeemed += 1
-                    redeemedCache[key] = status
-                    saveCache()
-                    stats.LastMsg = "OK: " .. code
-                elseif status == "ALREADY" then
-                    stats.Skipped += 1
-                    redeemedCache[key] = "ALREADY"
-                    saveCache()
-                    stats.LastMsg = "Used: " .. code
-                elseif status == "EXPIRED" then
-                    stats.Failed += 1
-                    redeemedCache[key] = "EXPIRED"
-                    saveCache()
-                    stats.LastMsg = "Expired: " .. code
-                elseif status == "NO_UI" then
-                    stats.Failed += 1
-                    stats.LastMsg = "Open Codes UI!"
-                    refreshHud()
-                    break
-                else
-                    stats.Failed += 1
-                    stats.LastMsg = "Err: " .. code
-                end
-
-                refreshHud()
-                if i < #codes then
-                    task.wait(CONFIG.DelayBetweenCodes)
-                end
-            end
-        end
-
+        fn(myToken)
         if myToken == runToken then
             isRunning = false
-            if stats.LastMsg ~= "Open Codes UI!" then
-                stats.LastMsg = "Done!"
-            end
             refreshHud()
+        end
+    end)
+end
+
+local function runRedeemAll(extraCodes)
+    launchTask(function(myToken)
+        runCodesOnlyTask(myToken, extraCodes)
+        if myToken == runToken and stats.LastMsg ~= "Open Codes UI!" then
+            stats.LastMsg = "Codes Done!"
+        end
+    end)
+end
+
+local function runClaimBattlepass()
+    launchTask(function(myToken)
+        claimBattlepassTask(myToken)
+    end)
+end
+
+local function runClaimMilestones()
+    launchTask(function(myToken)
+        claimLevelMilestonesTask(myToken)
+    end)
+end
+
+local function runAllTasks(extraCodes)
+    launchTask(function(myToken)
+        runCodesOnlyTask(myToken, extraCodes)
+        if not isAlive or not isRunning or myToken ~= runToken then return end
+        if CONFIG.AutoClaimBattlepass then
+            claimBattlepassTask(myToken)
+        end
+        if not isAlive or not isRunning or myToken ~= runToken then return end
+        if CONFIG.AutoClaimMilestones then
+            claimLevelMilestonesTask(myToken)
+        end
+        if myToken == runToken then
+            stats.LastMsg = "All Done!"
             print(string.format(
-                "[AutoRedeemCodes] Finished | Total:%d | OK/Sent:%d | Skip:%d | Expired/Fail:%d | Engine:%s",
-                stats.Total, stats.Redeemed, stats.Skipped, stats.Failed, stats.Engine
+                "[AutoRedeemCodes] All Done | Codes OK:%d Skip:%d | BP:%d | Milestones:%d",
+                stats.Redeemed, stats.Skipped, stats.BpClaimed, stats.MsClaimed
             ))
         end
     end)
@@ -636,8 +1182,8 @@ local function buildHUD()
 
     local frame = Instance.new("Frame")
     frame.Name = "Main"
-    frame.Size = UDim2.fromOffset(252, 146)
-    frame.Position = UDim2.new(0.5, -126, 0, 18)
+    frame.Size = UDim2.fromOffset(258, 172)
+    frame.Position = UDim2.new(0.5, -129, 0, 18)
     frame.BackgroundColor3 = Color3.fromRGB(16, 20, 28)
     frame.BackgroundTransparency = 0.10
     frame.BorderSizePixel = 0
@@ -660,7 +1206,7 @@ local function buildHUD()
     title.TextSize = 11
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.TextColor3 = Color3.fromRGB(250, 204, 21)
-    title.Text = "AA AUTO REDEEM CODES"
+    title.Text = "AA CODES + BP + MILESTONES"
     title.Parent = frame
 
     makeDraggable(title, frame)
@@ -695,7 +1241,7 @@ local function buildHUD()
 
     -- Paste extra/new codes box (supports multiple codes separated by space, comma, or newline)
     local codeBox = Instance.new("TextBox")
-    codeBox.Size = UDim2.new(1, -16, 0, 46)
+    codeBox.Size = UDim2.new(1, -16, 0, 42)
     codeBox.Position = UDim2.fromOffset(8, 60)
     codeBox.BackgroundColor3 = Color3.fromRGB(26, 32, 44)
     codeBox.BorderSizePixel = 0
@@ -714,10 +1260,10 @@ local function buildHUD()
     Instance.new("UICorner", codeBox).CornerRadius = UDim.new(0, 5)
     hudRefs.CodeBox = codeBox
 
-    local function makeBtn(label, x, w, bg, cb)
+    local function makeBtn(label, x, y, w, bg, cb)
         local btn = Instance.new("TextButton")
         btn.Size = UDim2.fromOffset(w, 24)
-        btn.Position = UDim2.fromOffset(x, 114)
+        btn.Position = UDim2.fromOffset(x, y)
         btn.BackgroundColor3 = bg
         btn.BorderSizePixel = 0
         btn.Font = Enum.Font.GothamSemibold
@@ -730,20 +1276,32 @@ local function buildHUD()
         return btn
     end
 
-    hudRefs.RunBtn = makeBtn("REDEEM ALL", 8, 92, Color3.fromRGB(22, 148, 102), function()
-        if not isRunning then
-            runRedeemAll()
-        end
+    -- Row 1: Individual actions (Codes | Battlepass | Milestones)
+    makeBtn("CODES", 8, 110, 74, Color3.fromRGB(22, 148, 102), function()
+        if not isRunning then runRedeemAll() end
     end)
 
-    makeBtn("STOP", 106, 56, Color3.fromRGB(185, 54, 62), function()
+    makeBtn("BATTLEPASS", 87, 110, 82, Color3.fromRGB(124, 58, 210), function()
+        if not isRunning then runClaimBattlepass() end
+    end)
+
+    makeBtn("MILESTONES", 174, 110, 76, Color3.fromRGB(205, 120, 20), function()
+        if not isRunning then runClaimMilestones() end
+    end)
+
+    -- Row 2: Run All | Stop | Reset Cache
+    hudRefs.RunAllBtn = makeBtn("RUN ALL", 8, 140, 92, Color3.fromRGB(14, 140, 185), function()
+        if not isRunning then runAllTasks() end
+    end)
+
+    makeBtn("STOP", 106, 140, 58, Color3.fromRGB(185, 54, 62), function()
         isRunning = false
         runToken += 1
         stats.LastMsg = "Stopped"
         refreshHud()
     end)
 
-    makeBtn("RESET CACHE", 168, 76, Color3.fromRGB(70, 80, 100), function()
+    makeBtn("RESET CACHE", 170, 140, 80, Color3.fromRGB(70, 80, 100), function()
         clearCache()
         stats.LastMsg = "Cache cleared"
         refreshHud()
@@ -766,6 +1324,18 @@ local API = {}
 
 function API.RedeemAll(extraCodes)
     runRedeemAll(extraCodes)
+end
+
+function API.ClaimBattlepass()
+    runClaimBattlepass()
+end
+
+function API.ClaimMilestones()
+    runClaimMilestones()
+end
+
+function API.RunAll(extraCodes)
+    runAllTasks(extraCodes)
 end
 
 function API.RedeemOne(code)
@@ -821,6 +1391,6 @@ _G.AutoRedeemCodes = API
 loadCache()
 buildHUD()
 if CONFIG.AutoStart then
-    runRedeemAll()
+    runAllTasks()
 end
-print("[AutoRedeemCodes] Ready | Press F7 to toggle HUD.")
+print("[AutoRedeemCodes] Ready (Codes + Battlepass + Level Milestones) | Press F7 to toggle HUD.")
