@@ -1,0 +1,889 @@
+-- d:\tool reg roblox\roblox_super_boost.lua
+-- Roblox Super Boost (FPS + CPU + RAM) — Pure Luau Client Optimizer
+-- Runtime: Roblox Luau (LocalScript / Client Environment)
+-- Features: Batched Frame-Budget Engine, Weak-Ref Memory Hygiene, Zero-Leak Event Queue,
+--           Lighting/Terrain/VFX/Mesh/RAM Optimizer, AFK 3D Render Pause, Mini HUD & Full Restore.
+
+-- Clean up previous instance if script is re-executed
+if _G.RobloxSuperBoost and type(_G.RobloxSuperBoost.Destroy) == "function" then
+    pcall(_G.RobloxSuperBoost.Destroy)
+end
+
+--// Services
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local Lighting          = game:GetService("Lighting")
+local Workspace         = game:GetService("Workspace")
+local Stats             = game:GetService("Stats")
+local UserInputService  = game:GetService("UserInputService")
+local SoundService      = game:GetService("SoundService")
+local CoreGui           = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+--// Optional runtime capabilities (safe feature detection)
+local fnSetFpsCap      = (type(setfpscap) == "function" and setfpscap) or nil
+local fnSetHiddenProp  = (type(sethiddenproperty) == "function" and sethiddenproperty) or nil
+local fnGetHui         = (type(gethui) == "function" and gethui) or nil
+
+--// Configuration Presets
+local PRESETS = {
+    Balanced = {
+        TargetFPS            = 240,
+        IdleFPS              = 20,
+        DisableShadows       = true,
+        DisablePostEffects   = true,
+        DisableGrass         = true,
+        FlattenWater         = true,
+        SimplifyMaterials    = false,
+        StripTextures        = false,
+        StripSurfaceApp      = true,
+        DisableParticles     = true,
+        DisableLights        = false,
+        StripOtherAccessories = false,
+        KeepCharacterDetails = true,
+        PauseRenderOnUnfocus = true,
+        AggressiveRamPurge   = false,
+    },
+    Ultra = {
+        TargetFPS            = 999,
+        IdleFPS              = 15,
+        DisableShadows       = true,
+        DisablePostEffects   = true,
+        DisableGrass         = true,
+        FlattenWater         = true,
+        SimplifyMaterials    = true,
+        StripTextures        = false,
+        StripSurfaceApp      = true,
+        DisableParticles     = true,
+        DisableLights        = true,
+        StripOtherAccessories = true,
+        KeepCharacterDetails = true,
+        PauseRenderOnUnfocus = true,
+        AggressiveRamPurge   = false,
+    },
+    Potato = {
+        TargetFPS            = 999,
+        IdleFPS              = 10,
+        DisableShadows       = true,
+        DisablePostEffects   = true,
+        DisableGrass         = true,
+        FlattenWater         = true,
+        SimplifyMaterials    = true,
+        StripTextures        = true,
+        StripSurfaceApp      = true,
+        DisableParticles     = true,
+        DisableLights        = true,
+        StripOtherAccessories = true,
+        KeepCharacterDetails = false,
+        PauseRenderOnUnfocus = true,
+        AggressiveRamPurge   = true,
+    },
+}
+
+local CONFIG = {
+    DefaultPreset      = "Ultra", -- "Balanced" | "Ultra" | "Potato"
+    FrameBudgetSec     = 0.004,   -- Max 4ms/frame spent optimizing -> zero freeze on huge maps
+    QueuePerFrame      = 80,      -- Max dynamic instances processed per Heartbeat
+    RamSweepInterval   = 25,      -- Seconds between automatic RAM hygiene passes
+    HudUpdateInterval  = 0.5,     -- HUD refresh rate in seconds (keeps HUD CPU cost < 0.02ms)
+    ShowHUD            = true,
+}
+
+--// State & Weak-Keyed Restore Cache (prevents memory leaks when objects are destroyed)
+local activePresetName = CONFIG.DefaultPreset
+local activeOpts       = PRESETS[activePresetName]
+local isAlive          = true
+local isBoostEnabled   = false
+local is3DRenderPaused = false
+
+local connections      = {}
+local pendingQueue     = {}
+local queueHead        = 1
+local queueTail        = 0
+local queuedLookup     = setmetatable({}, { __mode = "k" })
+
+local savedProps       = setmetatable({}, { __mode = "k" })
+local detachedParents  = {}
+local savedGlobal      = {}
+local statsCounters    = {
+    OptimizedParts   = 0,
+    DisabledVFX      = 0,
+    PurgedObjects    = 0,
+    LastRamSweepMB   = 0,
+}
+
+--// Utility Helpers
+local function trackConn(conn)
+    connections[#connections + 1] = conn
+    return conn
+end
+
+local function safeSetProp(inst, prop, value)
+    if not inst or not inst.Parent then return false end
+    local okGet, current = pcall(function()
+        return inst[prop]
+    end)
+    if not okGet then return false end
+    if current == value then return true end
+
+    local bucket = savedProps[inst]
+    if not bucket then
+        bucket = {}
+        savedProps[inst] = bucket
+    end
+    if bucket[prop] == nil then
+        bucket[prop] = current
+    end
+
+    local okSet = pcall(function()
+        inst[prop] = value
+    end)
+    return okSet
+end
+
+local function safeSetHidden(inst, prop, value)
+    if not fnSetHiddenProp or not inst then return false end
+    return pcall(fnSetHiddenProp, inst, prop, value)
+end
+
+local function isCharacterDescendant(inst)
+    local curr = inst
+    while curr and curr ~= Workspace do
+        if curr:FindFirstChildOfClass("Humanoid") then
+            return true, curr
+        end
+        curr = curr.Parent
+    end
+    return false, nil
+end
+
+local function isLocalCharacterDescendant(inst)
+    local char = LocalPlayer and LocalPlayer.Character
+    return char ~= nil and inst:IsDescendantOf(char)
+end
+
+--// 1. Engine, FPS Cap, Lighting & Terrain Optimizer
+local function applyGlobalEngineSettings(opts)
+    -- FPS Cap
+    if fnSetFpsCap then
+        pcall(fnSetFpsCap, opts.TargetFPS)
+    end
+
+    -- Rendering & Graphics Quality
+    pcall(function()
+        local renderSettings = settings().Rendering
+        if savedGlobal.QualityLevel == nil then
+            savedGlobal.QualityLevel = renderSettings.QualityLevel
+            savedGlobal.MeshPartDetailLevel = renderSettings.MeshPartDetailLevel
+        end
+        renderSettings.QualityLevel = Enum.QualityLevel.Level01
+        renderSettings.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+        renderSettings.EagerBulkExecution = false
+    end)
+
+    pcall(function()
+        local gameSettings = UserSettings():GetService("UserGameSettings")
+        if savedGlobal.SavedQualityLevel == nil then
+            savedGlobal.SavedQualityLevel = gameSettings.SavedQualityLevel
+        end
+        gameSettings.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+    end)
+
+    -- Lighting Pipeline
+    if savedGlobal.GlobalShadows == nil then
+        savedGlobal.GlobalShadows            = Lighting.GlobalShadows
+        savedGlobal.FogEnd                   = Lighting.FogEnd
+        savedGlobal.FogStart                 = Lighting.FogStart
+        savedGlobal.ShadowSoftness           = Lighting.ShadowSoftness
+        savedGlobal.EnvironmentDiffuseScale  = Lighting.EnvironmentDiffuseScale
+        savedGlobal.EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale
+        local okTech, tech = pcall(function() return Lighting.Technology end)
+        if okTech then savedGlobal.Technology = tech end
+    end
+
+    if opts.DisableShadows then
+        Lighting.GlobalShadows = false
+        pcall(function() Lighting.ShadowSoftness = 0 end)
+        pcall(function() Lighting.EnvironmentDiffuseScale = 0 end)
+        pcall(function() Lighting.EnvironmentSpecularScale = 0 end)
+        -- Switch from Future/ShadowMap to Compatibility or Voxel for huge GPU/CPU gain
+        if not safeSetHidden(Lighting, "Technology", Enum.Technology.Compatibility) then
+            safeSetHidden(Lighting, "Technology", Enum.Technology.Voxel)
+        end
+    end
+
+    Lighting.FogEnd = 9e9
+    Lighting.FogStart = 9e9
+
+    -- Lighting Effects (Bloom, Blur, SunRays, DOF, ColorCorrection, Atmosphere)
+    if opts.DisablePostEffects then
+        for _, child in ipairs(Lighting:GetChildren()) do
+            if child:IsA("PostEffect") then
+                safeSetProp(child, "Enabled", false)
+                statsCounters.DisabledVFX += 1
+            elseif child:IsA("Atmosphere") then
+                safeSetProp(child, "Density", 0)
+                safeSetProp(child, "Glare", 0)
+                safeSetProp(child, "Haze", 0)
+            elseif child:IsA("Clouds") then
+                safeSetProp(child, "Enabled", false)
+            end
+        end
+    end
+
+    -- Terrain (Water + 3D Grass)
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if terrain then
+        if savedGlobal.WaterWaveSize == nil then
+            savedGlobal.WaterWaveSize     = terrain.WaterWaveSize
+            savedGlobal.WaterWaveSpeed    = terrain.WaterWaveSpeed
+            savedGlobal.WaterReflectance  = terrain.WaterReflectance
+            savedGlobal.WaterTransparency = terrain.WaterTransparency
+        end
+
+        if opts.FlattenWater then
+            terrain.WaterWaveSize     = 0
+            terrain.WaterWaveSpeed    = 0
+            terrain.WaterReflectance  = 0
+            terrain.WaterTransparency = 0
+        end
+
+        if opts.DisableGrass then
+            safeSetHidden(terrain, "Decoration", false)
+        end
+    end
+
+    -- Audio DSP overhead reduction
+    pcall(function()
+        if savedGlobal.AmbientReverb == nil then
+            savedGlobal.AmbientReverb = SoundService.AmbientReverb
+        end
+        SoundService.AmbientReverb = Enum.ReverbType.NoReverb
+    end)
+
+    -- Workspace throttling hints (reduces CPU cost of distant animations/physics)
+    pcall(function()
+        Workspace.ClientAnimatorThrottling = Enum.ClientAnimatorThrottlingMode.Enabled
+    end)
+    pcall(function()
+        Workspace.InterpolationThrottling = Enum.InterpolationThrottlingMode.Enabled
+    end)
+end
+
+--// 2. Per-Instance Optimizer (Geometry, Materials, Textures, VFX, Accessories)
+local function optimizeInstance(inst, opts)
+    if not inst or not inst.Parent then return end
+
+    -- BasePart / MeshPart / UnionOperation
+    if inst:IsA("BasePart") then
+        if opts.DisableShadows then
+            safeSetProp(inst, "CastShadow", false)
+        end
+        if opts.SimplifyMaterials then
+            safeSetProp(inst, "Material", Enum.Material.SmoothPlastic)
+            safeSetProp(inst, "Reflectance", 0)
+            pcall(function()
+                if inst.MaterialVariant ~= "" then
+                    safeSetProp(inst, "MaterialVariant", "")
+                end
+            end)
+        end
+        if inst:IsA("MeshPart") then
+            pcall(function()
+                safeSetProp(inst, "RenderFidelity", Enum.RenderFidelity.Performance)
+            end)
+            if opts.StripTextures then
+                local keep = opts.KeepCharacterDetails and isCharacterDescendant(inst)
+                if not keep then
+                    safeSetProp(inst, "TextureID", "")
+                end
+            end
+        end
+        statsCounters.OptimizedParts += 1
+        return
+    end
+
+    -- PBR SurfaceAppearance (heavy VRAM & fragment shader load)
+    if inst:IsA("SurfaceAppearance") and opts.StripSurfaceApp then
+        if opts.AggressiveRamPurge then
+            pcall(function() inst:Destroy() end)
+            statsCounters.PurgedObjects += 1
+        else
+            local origParent = inst.Parent
+            if origParent then
+                detachedParents[inst] = origParent
+                pcall(function() inst.Parent = nil end)
+                statsCounters.PurgedObjects += 1
+            end
+        end
+        return
+    end
+
+    -- Decals & Textures
+    if (inst:IsA("Decal") or inst:IsA("Texture")) and opts.StripTextures then
+        if opts.KeepCharacterDetails and isCharacterDescendant(inst) then
+            return
+        end
+        safeSetProp(inst, "Transparency", 1)
+        statsCounters.OptimizedParts += 1
+        return
+    end
+
+    -- Particle / VFX systems (Major CPU + GPU overdraw)
+    if opts.DisableParticles then
+        if inst:IsA("ParticleEmitter") or inst:IsA("Trail") then
+            safeSetProp(inst, "Enabled", false)
+            safeSetProp(inst, "Lifetime", NumberRange.new(0))
+            if inst:IsA("ParticleEmitter") then
+                safeSetProp(inst, "Rate", 0)
+            end
+            statsCounters.DisabledVFX += 1
+            return
+        elseif inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("Beam") then
+            safeSetProp(inst, "Enabled", false)
+            statsCounters.DisabledVFX += 1
+            return
+        elseif inst:IsA("Explosion") then
+            safeSetProp(inst, "Visible", false)
+            safeSetProp(inst, "BlastPressure", 1)
+            safeSetProp(inst, "BlastRadius", 1)
+            statsCounters.DisabledVFX += 1
+            return
+        end
+    end
+
+    -- Dynamic Light Sources
+    if opts.DisableLights and inst:IsA("Light") then
+        safeSetProp(inst, "Enabled", false)
+        statsCounters.DisabledVFX += 1
+        return
+    end
+
+    -- Layered Clothing / Accessories on other players (Saves CPU skinning + VRAM)
+    if opts.StripOtherAccessories then
+        if inst:IsA("Accessory") or inst:IsA("WrapLayer") then
+            local inChar, _ = isCharacterDescendant(inst)
+            if inChar and not isLocalCharacterDescendant(inst) then
+                if opts.AggressiveRamPurge then
+                    pcall(function() inst:Destroy() end)
+                    statsCounters.PurgedObjects += 1
+                else
+                    local handle = inst:FindFirstChild("Handle")
+                    if handle and handle:IsA("BasePart") then
+                        safeSetProp(handle, "Transparency", 1)
+                        safeSetProp(handle, "CastShadow", false)
+                    end
+                end
+            end
+            return
+        end
+    end
+end
+
+--// 3. Non-Blocking Batched Workspace Scan (Zero Lag Spikes)
+local scanToken = 0
+
+local function runBatchedWorkspaceScan(opts)
+    scanToken += 1
+    local myToken = scanToken
+
+    task.spawn(function()
+        local descendants = Workspace:GetDescendants()
+        local total = #descendants
+        local frameStart = os.clock()
+
+        for i = 1, total do
+            if not isAlive or not isBoostEnabled or myToken ~= scanToken then
+                return
+            end
+
+            optimizeInstance(descendants[i], opts)
+
+            -- Yield when exceeding 4ms frame budget to keep FPS smooth during scan
+            if (i % 64) == 0 and (os.clock() - frameStart) >= CONFIG.FrameBudgetSec then
+                task.wait()
+                frameStart = os.clock()
+            end
+        end
+    end)
+end
+
+--// 4. Dynamic Instance Queue (Throttled per Heartbeat)
+local function enqueueInstance(inst)
+    if not isBoostEnabled or not inst or queuedLookup[inst] then return end
+    queuedLookup[inst] = true
+    queueTail += 1
+    pendingQueue[queueTail] = inst
+end
+
+local function processDynamicQueue()
+    if not isBoostEnabled or queueHead > queueTail then return end
+
+    local processed = 0
+    local startT = os.clock()
+
+    while queueHead <= queueTail and processed < CONFIG.QueuePerFrame do
+        local inst = pendingQueue[queueHead]
+        pendingQueue[queueHead] = nil
+        queueHead += 1
+
+        if inst then
+            queuedLookup[inst] = nil
+            optimizeInstance(inst, activeOpts)
+        end
+
+        processed += 1
+        if (processed % 20) == 0 and (os.clock() - startT) >= CONFIG.FrameBudgetSec then
+            break
+        end
+    end
+
+    -- Reset ring indices when queue empties to prevent integer growth
+    if queueHead > queueTail then
+        queueHead = 1
+        queueTail = 0
+    end
+end
+
+--// 5. RAM Hygiene & Memory Sweeper
+local function getTotalMemoryMB()
+    local ok, totalMB = pcall(function()
+        return Stats:GetTotalMemoryUsageMb()
+    end)
+    if ok and type(totalMB) == "number" then
+        return totalMB
+    end
+    return gcinfo() / 1024
+end
+
+local function cleanRamNow()
+    local beforeMB = getTotalMemoryMB()
+
+    -- Compact our own pending queue if stale
+    if queueHead > queueTail then
+        table.clear(pendingQueue)
+        queueHead = 1
+        queueTail = 0
+    end
+
+    -- Purge orphaned/disabled visual clutter in Potato/Aggressive mode (non-blocking frame-budgeted)
+    if activeOpts.AggressiveRamPurge then
+        task.spawn(function()
+            local descendants = Workspace:GetDescendants()
+            local purged = 0
+            local frameStart = os.clock()
+            for i = 1, #descendants do
+                if not isAlive or not isBoostEnabled then return end
+                local inst = descendants[i]
+                if inst and inst.Parent and (inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles")) then
+                    if inst.Enabled == false then
+                        pcall(function() inst:Destroy() end)
+                        purged += 1
+                    end
+                end
+                if purged >= 250 then break end
+                if (i % 128) == 0 and (os.clock() - frameStart) >= CONFIG.FrameBudgetSec then
+                    task.wait()
+                    frameStart = os.clock()
+                end
+            end
+            statsCounters.PurgedObjects += purged
+        end)
+    end
+
+    -- Trigger Luau/Lua garbage collection where supported (safe pcall)
+    pcall(function()
+        if type(collectgarbage) == "function" then
+            collectgarbage("collect")
+        end
+    end)
+
+    -- Small allocation drop to encourage Luau incremental GC step
+    task.defer(function()
+        local afterMB = getTotalMemoryMB()
+        statsCounters.LastRamSweepMB = math.max(0, beforeMB - afterMB)
+    end)
+
+    return beforeMB
+end
+
+--// 6. Restore Original State
+local function restoreAllSettings()
+    isBoostEnabled = false
+    scanToken += 1
+    table.clear(pendingQueue)
+    queueHead = 1
+    queueTail = 0
+
+    -- Restore 3D rendering & FPS cap
+    pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    is3DRenderPaused = false
+    if fnSetFpsCap then
+        pcall(fnSetFpsCap, 60)
+    end
+
+    -- Restore Rendering settings
+    pcall(function()
+        local r = settings().Rendering
+        if savedGlobal.QualityLevel ~= nil then r.QualityLevel = savedGlobal.QualityLevel end
+        if savedGlobal.MeshPartDetailLevel ~= nil then r.MeshPartDetailLevel = savedGlobal.MeshPartDetailLevel end
+    end)
+    pcall(function()
+        local g = UserSettings():GetService("UserGameSettings")
+        if savedGlobal.SavedQualityLevel ~= nil then g.SavedQualityLevel = savedGlobal.SavedQualityLevel end
+    end)
+
+    -- Restore Lighting
+    if savedGlobal.GlobalShadows ~= nil then
+        Lighting.GlobalShadows = savedGlobal.GlobalShadows
+        Lighting.FogEnd = savedGlobal.FogEnd
+        Lighting.FogStart = savedGlobal.FogStart
+        pcall(function() Lighting.ShadowSoftness = savedGlobal.ShadowSoftness end)
+        pcall(function() Lighting.EnvironmentDiffuseScale = savedGlobal.EnvironmentDiffuseScale end)
+        pcall(function() Lighting.EnvironmentSpecularScale = savedGlobal.EnvironmentSpecularScale end)
+        if savedGlobal.Technology ~= nil then
+            safeSetHidden(Lighting, "Technology", savedGlobal.Technology)
+        end
+    end
+
+    -- Re-attach saved SurfaceAppearances
+    for inst, origParent in pairs(detachedParents) do
+        if inst and origParent and origParent.Parent then
+            pcall(function() inst.Parent = origParent end)
+        end
+        detachedParents[inst] = nil
+    end
+
+    -- Restore Terrain
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if terrain and savedGlobal.WaterWaveSize ~= nil then
+        terrain.WaterWaveSize     = savedGlobal.WaterWaveSize
+        terrain.WaterWaveSpeed    = savedGlobal.WaterWaveSpeed
+        terrain.WaterReflectance  = savedGlobal.WaterReflectance
+        terrain.WaterTransparency = savedGlobal.WaterTransparency
+        safeSetHidden(terrain, "Decoration", true)
+    end
+
+    -- Restore Audio
+    if savedGlobal.AmbientReverb ~= nil then
+        pcall(function() SoundService.AmbientReverb = savedGlobal.AmbientReverb end)
+    end
+
+    -- Restore modified instances in non-blocking chunks
+    task.spawn(function()
+        local count = 0
+        for inst, props in pairs(savedProps) do
+            if inst and inst.Parent then
+                for prop, origVal in pairs(props) do
+                    pcall(function() inst[prop] = origVal end)
+                end
+            end
+            savedProps[inst] = nil
+            count += 1
+            if (count % 150) == 0 then
+                task.wait()
+            end
+        end
+    end)
+end
+
+--// 7. Apply / Switch Preset
+local function applyBoost(presetName)
+    if presetName and PRESETS[presetName] then
+        activePresetName = presetName
+        activeOpts = PRESETS[presetName]
+    end
+    isBoostEnabled = true
+    statsCounters.OptimizedParts = 0
+    statsCounters.DisabledVFX = 0
+
+    applyGlobalEngineSettings(activeOpts)
+    runBatchedWorkspaceScan(activeOpts)
+    cleanRamNow()
+end
+
+--// 8. Minimalist Zero-Overhead Telemetry HUD
+local hudGui = nil
+local hudLabels = {}
+
+local function getGuiParent()
+    if fnGetHui then
+        local ok, hui = pcall(fnGetHui)
+        if ok and hui then return hui end
+    end
+    local okCore = pcall(function() return CoreGui.Name end)
+    if okCore then
+        local test = Instance.new("Folder")
+        local okParent = pcall(function() test.Parent = CoreGui end)
+        test:Destroy()
+        if okParent then return CoreGui end
+    end
+    return LocalPlayer and LocalPlayer:WaitForChild("PlayerGui", 5)
+end
+
+local function buildHUD()
+    local parent = getGuiParent()
+    if not parent then return end
+
+    hudGui = Instance.new("ScreenGui")
+    hudGui.Name = "RobloxSuperBoostHUD"
+    hudGui.ResetOnSpawn = false
+    hudGui.IgnoreGuiInset = true
+    hudGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    hudGui.Enabled = CONFIG.ShowHUD
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Main"
+    frame.Size = UDim2.fromOffset(252, 118)
+    frame.Position = UDim2.new(0, 14, 0, 14)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+    frame.BackgroundTransparency = 0.14
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = hudGui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(52, 211, 153)
+    stroke.Thickness = 1
+    stroke.Transparency = 0.35
+    stroke.Parent = frame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -30, 0, 22)
+    title.Position = UDim2.fromOffset(10, 4)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 12
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = Color3.fromRGB(52, 211, 153)
+    title.Text = "SUPER BOOST  [" .. activePresetName:upper() .. "]"
+    title.Parent = frame
+    hudLabels.Title = title
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.fromOffset(20, 20)
+    closeBtn.Position = UDim2.new(1, -24, 0, 5)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(40, 44, 56)
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 11
+    closeBtn.TextColor3 = Color3.fromRGB(220, 220, 220)
+    closeBtn.Text = "X"
+    closeBtn.Parent = frame
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 4)
+
+    trackConn(closeBtn.MouseButton1Click:Connect(function()
+        if hudGui then hudGui.Enabled = false end
+    end))
+
+    local metrics = Instance.new("TextLabel")
+    metrics.Size = UDim2.new(1, -20, 0, 34)
+    metrics.Position = UDim2.fromOffset(10, 28)
+    metrics.BackgroundTransparency = 1
+    metrics.Font = Enum.Font.Code
+    metrics.TextSize = 11
+    metrics.TextXAlignment = Enum.TextXAlignment.Left
+    metrics.TextYAlignment = Enum.TextYAlignment.Top
+    metrics.TextColor3 = Color3.fromRGB(235, 240, 245)
+    metrics.Text = "FPS: --  |  CPU: -- ms\nRAM: -- MB  |  Lua: -- MB"
+    metrics.Parent = frame
+    hudLabels.Metrics = metrics
+
+    local function makeBtn(label, x, y, w, bg, callback)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.fromOffset(w, 22)
+        btn.Position = UDim2.fromOffset(x, y)
+        btn.BackgroundColor3 = bg
+        btn.BorderSizePixel = 0
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 10
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        btn.Text = label
+        btn.Parent = frame
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+        trackConn(btn.MouseButton1Click:Connect(callback))
+        return btn
+    end
+
+    makeBtn("BALANCED", 10, 66, 74, Color3.fromRGB(45, 95, 160), function()
+        applyBoost("Balanced")
+        title.Text = "SUPER BOOST  [BALANCED]"
+    end)
+
+    makeBtn("ULTRA", 89, 66, 74, Color3.fromRGB(22, 145, 98), function()
+        applyBoost("Ultra")
+        title.Text = "SUPER BOOST  [ULTRA]"
+    end)
+
+    makeBtn("POTATO", 168, 66, 74, Color3.fromRGB(185, 110, 20), function()
+        applyBoost("Potato")
+        title.Text = "SUPER BOOST  [POTATO]"
+    end)
+
+    makeBtn("CLEAN RAM", 10, 91, 74, Color3.fromRGB(110, 65, 175), function()
+        cleanRamNow()
+    end)
+
+    local renderBtn
+    renderBtn = makeBtn("3D: ON", 89, 91, 74, Color3.fromRGB(55, 62, 78), function()
+        is3DRenderPaused = not is3DRenderPaused
+        pcall(function() RunService:Set3dRenderingEnabled(not is3DRenderPaused) end)
+        renderBtn.Text = is3DRenderPaused and "3D: OFF" or "3D: ON"
+    end)
+    hudLabels.RenderBtn = renderBtn
+
+    makeBtn("RESTORE", 168, 91, 74, Color3.fromRGB(175, 48, 56), function()
+        restoreAllSettings()
+        title.Text = "SUPER BOOST  [OFF]"
+        renderBtn.Text = "3D: ON"
+    end)
+
+    hudGui.Parent = parent
+end
+
+--// 9. Event Listeners & Heartbeat Loop
+trackConn(Workspace.DescendantAdded:Connect(enqueueInstance))
+
+trackConn(Lighting.ChildAdded:Connect(function(child)
+    if not isBoostEnabled or not activeOpts.DisablePostEffects then return end
+    task.defer(function()
+        if child:IsA("PostEffect") or child:IsA("Clouds") then
+            safeSetProp(child, "Enabled", false)
+        elseif child:IsA("Atmosphere") then
+            safeSetProp(child, "Density", 0)
+            safeSetProp(child, "Glare", 0)
+            safeSetProp(child, "Haze", 0)
+        end
+    end)
+end))
+
+-- AFK Tab-Out CPU/GPU Saver
+trackConn(UserInputService.WindowFocusReleased:Connect(function()
+    if not isBoostEnabled or not activeOpts.PauseRenderOnUnfocus then return end
+    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+    if fnSetFpsCap then pcall(fnSetFpsCap, activeOpts.IdleFPS) end
+end))
+
+trackConn(UserInputService.WindowFocused:Connect(function()
+    if not isBoostEnabled then return end
+    if not is3DRenderPaused then
+        pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    end
+    if fnSetFpsCap then pcall(fnSetFpsCap, activeOpts.TargetFPS) end
+end))
+
+-- Toggle HUD Hotkey (RightShift)
+trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == Enum.KeyCode.RightShift and hudGui then
+        hudGui.Enabled = not hudGui.Enabled
+    end
+end))
+
+-- Main Heartbeat (Dynamic Queue + Smoothed FPS/CPU/RAM Telemetry + Periodic RAM Sweep)
+local emaDt       = 1 / 60
+local hudAccum    = 0
+local ramAccum    = 0
+
+trackConn(RunService.Heartbeat:Connect(function(dt)
+    if not isAlive then return end
+
+    processDynamicQueue()
+
+    -- Exponential Moving Average for stable FPS & Frame Time readout
+    if dt > 0 and dt < 1 then
+        emaDt = emaDt * 0.9 + dt * 0.1
+    end
+
+    hudAccum += dt
+    if hudAccum >= CONFIG.HudUpdateInterval then
+        hudAccum = 0
+        if hudGui and hudGui.Enabled and hudLabels.Metrics then
+            local fps    = math.floor((1 / math.max(emaDt, 0.0001)) + 0.5)
+            local ms     = emaDt * 1000
+            local totalM = getTotalMemoryMB()
+            local luaM   = gcinfo() / 1024
+            hudLabels.Metrics.Text = string.format(
+                "FPS: %d  |  Frame: %.1f ms\nRAM: %.0f MB | Lua: %.1f MB",
+                fps, ms, totalM, luaM
+            )
+        end
+    end
+
+    ramAccum += dt
+    if isBoostEnabled and ramAccum >= CONFIG.RamSweepInterval then
+        ramAccum = 0
+        cleanRamNow()
+    end
+end))
+
+--// 10. Public Control API
+local API = {}
+
+function API.SetPreset(presetName)
+    if not PRESETS[presetName] then
+        warn("[RobloxSuperBoost] Unknown preset: " .. tostring(presetName) .. " (use Balanced | Ultra | Potato)")
+        return
+    end
+    applyBoost(presetName)
+    if hudLabels.Title then
+        hudLabels.Title.Text = "SUPER BOOST  [" .. presetName:upper() .. "]"
+    end
+end
+
+function API.Enable()
+    applyBoost(activePresetName)
+end
+
+function API.Disable()
+    restoreAllSettings()
+end
+
+function API.CleanRamNow()
+    return cleanRamNow()
+end
+
+function API.ToggleHUD()
+    if hudGui then
+        hudGui.Enabled = not hudGui.Enabled
+    end
+end
+
+function API.GetStats()
+    return {
+        Preset         = activePresetName,
+        Enabled        = isBoostEnabled,
+        TotalMemoryMB  = getTotalMemoryMB(),
+        LuaHeapMB      = gcinfo() / 1024,
+        OptimizedParts = statsCounters.OptimizedParts,
+        DisabledVFX    = statsCounters.DisabledVFX,
+        PurgedObjects  = statsCounters.PurgedObjects,
+    }
+end
+
+function API.Destroy()
+    isAlive = false
+    restoreAllSettings()
+    for i = 1, #connections do
+        pcall(function() connections[i]:Disconnect() end)
+    end
+    table.clear(connections)
+    if hudGui then
+        pcall(function() hudGui:Destroy() end)
+        hudGui = nil
+    end
+    _G.RobloxSuperBoost = nil
+end
+
+_G.RobloxSuperBoost = API
+
+--// Boot
+buildHUD()
+applyBoost(CONFIG.DefaultPreset)
+print(string.format("[RobloxSuperBoost] Active (%s preset) | Press RightShift to toggle HUD.", activePresetName))
