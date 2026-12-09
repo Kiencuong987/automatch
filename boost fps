@@ -1,9 +1,11 @@
 -- d:\tool reg roblox\auto_find_match.lua
--- Auto Find Match — Smart UI Detector & Multi-Method Clicker (PC + Mobile)
+-- Auto Match Loop (Shop [X] -> Leave -> Next -> Find Match) — PC + Mobile Luau Client Script
 -- Runtime: Roblox Luau (Client Environment)
--- Features: Exact "Find Match" Button Discovery (TextButton/ImageButton/Child TextLabel),
---           True Viewport & GuiInset Calculation, firesignal + VirtualInputManager Cascade,
---           Anti-AFK Idle Protection, Touch+Mouse Draggable Mini HUD & Clean Toggle API.
+-- Sequence:
+--   1. Village Shop! popup  -> Click red [X] close button
+--   2. LEAVE THE SHOP?      -> Click green [Leave] button
+--   3. VICTORY / DEFEAT     -> Click green [Next] button
+--   4. Post-Match Bar       -> Click blue [Find Match] button (with 0/1 zero-toggle guard)
 
 -- Clean up previous instance if re-executed
 if _G.AutoFindMatch and type(_G.AutoFindMatch.Destroy) == "function" then
@@ -11,12 +13,11 @@ if _G.AutoFindMatch and type(_G.AutoFindMatch.Destroy) == "function" then
 end
 
 --// Services
-local Players             = game:GetService("Players")
-local RunService          = game:GetService("RunService")
-local GuiService          = game:GetService("GuiService")
-local UserInputService    = game:GetService("UserInputService")
-local Workspace           = game:GetService("Workspace")
-local CoreGui             = game:GetService("CoreGui")
+local Players          = game:GetService("Players")
+local GuiService       = game:GetService("GuiService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace        = game:GetService("Workspace")
+local CoreGui          = game:GetService("CoreGui")
 
 local okVim, VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
 if not okVim then VirtualInputManager = nil end
@@ -38,56 +39,53 @@ local fnQueueTeleport  = (type(queue_on_teleport) == "function" and queue_on_tel
 
 --// Configuration
 local CONFIG = {
-    Enabled           = true,  -- Start active immediately
-    ScanInterval      = 0.35,  -- Seconds between UI scans (low CPU)
-    SettleDelay       = 0.45,  -- Wait after button appears so tween animation finishes
-    RetryCooldown     = 2.5,   -- Retry interval ONLY if still showing "Waiting for Players: 0/..."
-    MaxRetriesPerEnd  = 3,     -- Safety cap so it never spam-toggles the button
-    AntiAFK           = true,  -- Prevent 20-minute Roblox idle kick while farming
-    ShowHUD           = true,
-    -- Optional: paste your raw loadstring URL here to auto-reload after Find Match teleports you
-    -- Example: 'loadstring(game:HttpGet("https://raw.githubusercontent.com/..."))()'
-    AutoReloadCode    = "",
+    Enabled              = true,  -- Start active immediately
+    ScanInterval         = 0.30,  -- Seconds between UI scans (low CPU)
+    SettleDelay          = 0.35,  -- Wait after a step button appears so tween finishes
+    StepCooldown         = 0.65,  -- Cooldown between clicks for Shop [X] / Leave / Next
+    FindMatchRetryDelay  = 2.50,  -- Retry Find Match ONLY if "Waiting for Players: 0/..." persists
+    FindMatchMaxRetries  = 3,     -- Safety cap so it never spam-toggles Find Match
+    AntiAFK              = true,  -- Prevent 20-minute Roblox idle kick while farming
+    ShowHUD              = true,
+    -- Optional: paste your loadstring here to auto-reload after Find Match teleports you
+    AutoReloadCode       = "",
 }
 
--- Target button labels (normalized lowercase, stripped of RichText & extra spaces)
-local TARGET_TEXTS = {
+local FIND_MATCH_TEXTS = {
     ["find match"]   = true,
     ["findmatch"]    = true,
     ["find a match"] = true,
 }
 
--- Stop clicking if button text transitions to any active matchmaking state
-local IGNORE_TEXTS = {
-    ["cancel"]       = true,
-    ["searching"]    = true,
-    ["finding"]      = true,
-    ["match found"]  = true,
-    ["joining"]      = true,
+local FIND_MATCH_IGNORE_TEXTS = {
+    "cancel", "searching", "finding", "match found", "joining",
+}
+
+local CLOSE_BUTTON_NAMES = {
+    "close", "exit", "dismiss", "quit", "closebtn", "closebutton", "xbtn", "xbutton",
 }
 
 --// State
-local isAlive        = true
-local isEnabled      = CONFIG.Enabled
-local clickCount     = 0
-local lastClickTime  = 0
-local firstSeenAt    = 0
-local clicksThisShow = 0
-local lastStatusText = "Scanning..."
-local cachedButton   = nil
-local connections    = {}
-local hudGui         = nil
-local hudRefs        = {}
+local isAlive          = true
+local isEnabled        = CONFIG.Enabled
+local totalClicks      = 0
+local lastStepKey      = ""
+local stepFirstSeenAt  = 0
+local lastClickTime    = 0
+local findMatchClicks  = 0
+local lastStatusText   = "Waiting for match end..."
+local connections      = {}
+local hudGui           = nil
+local hudRefs          = {}
 
 local function trackConn(conn)
     connections[#connections + 1] = conn
     return conn
 end
 
---// Text Normalization
+--// Text Helpers
 local function normalizeText(raw)
     if type(raw) ~= "string" or raw == "" then return "" end
-    -- Strip Roblox RichText tags (<font ...>, <b>, etc.)
     local clean = string.gsub(raw, "<[^>]->", "")
     clean = string.gsub(clean, "^%s+", "")
     clean = string.gsub(clean, "%s+$", "")
@@ -95,7 +93,22 @@ local function normalizeText(raw)
     return string.lower(clean)
 end
 
---// True Visibility & Screen Bounds Check
+local function getButtonNormalizedTexts(btn)
+    local texts = {}
+    if btn:IsA("TextButton") then
+        local t = normalizeText(btn.Text)
+        if t ~= "" then texts[#texts + 1] = t end
+    end
+    for _, d in ipairs(btn:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+            local t = normalizeText(d.Text)
+            if t ~= "" then texts[#texts + 1] = t end
+        end
+    end
+    return texts
+end
+
+--// Visibility & Geometry Helpers
 local function getAncestorScreenGui(inst)
     local curr = inst
     while curr and curr ~= PlayerGui and curr ~= game do
@@ -140,13 +153,11 @@ local function isEffectivelyVisible(guiObj)
     return true
 end
 
---// Find Clickable GuiButton from a matching TextLabel or GuiButton
 local function resolveClickableButton(inst)
     if inst:IsA("GuiButton") then
         return inst
     end
 
-    -- Walk up up to 3 levels to find enclosing TextButton / ImageButton
     local curr = inst.Parent
     for _ = 1, 3 do
         if not curr or curr == PlayerGui then break end
@@ -156,7 +167,6 @@ local function resolveClickableButton(inst)
         curr = curr.Parent
     end
 
-    -- Check sibling GuiButton inside the immediate container (common in Roblox UI templates)
     local parent = inst.Parent
     if parent and parent:IsA("GuiObject") then
         for _, sibling in ipairs(parent:GetChildren()) do
@@ -169,63 +179,163 @@ local function resolveClickableButton(inst)
     return nil
 end
 
-local function buttonHasIgnoredState(btn)
-    if btn:IsA("TextButton") then
-        local t = normalizeText(btn.Text)
-        for key in pairs(IGNORE_TEXTS) do
-            if string.find(t, key, 1, true) then return true end
-        end
-    end
-    for _, desc in ipairs(btn:GetDescendants()) do
-        if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+local function screenGuiContainsVisibleText(sg, needle)
+    for _, desc in ipairs(sg:GetDescendants()) do
+        if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isEffectivelyVisible(desc) then
             local t = normalizeText(desc.Text)
-            for key in pairs(IGNORE_TEXTS) do
-                if string.find(t, key, 1, true) then return true end
+            if string.find(t, needle, 1, true) then
+                return true, desc
             end
         end
     end
-    return false
+    return false, nil
 end
 
-local function matchesFindMatchText(inst)
-    if not (inst:IsA("TextButton") or inst:IsA("TextLabel")) then
-        return false
-    end
-    local txt = normalizeText(inst.Text)
-    if TARGET_TEXTS[txt] then
-        return true
-    end
-    return false
-end
-
-local function findVisibleFindMatchButton()
-    -- Fast path: validate previously cached button first (O(1))
-    if cachedButton and cachedButton.Parent and isEffectivelyVisible(cachedButton) then
-        if not buttonHasIgnoredState(cachedButton) then
-            if matchesFindMatchText(cachedButton) then
-                return cachedButton
-            end
-            for _, d in ipairs(cachedButton:GetDescendants()) do
-                if matchesFindMatchText(d) and isEffectivelyVisible(d) then
-                    return cachedButton
+local function findVisibleButtonByExactTextInGui(sg, exactMap)
+    for _, desc in ipairs(sg:GetDescendants()) do
+        if (desc:IsA("TextButton") or desc:IsA("TextLabel")) and isEffectivelyVisible(desc) then
+            local t = normalizeText(desc.Text)
+            if exactMap[t] then
+                local btn = resolveClickableButton(desc)
+                if btn and isEffectivelyVisible(btn) then
+                    return btn
                 end
             end
         end
     end
-    cachedButton = nil
+    return nil
+end
 
+--// Step 2 Detector (Checked FIRST when Shop modal is open): "LEAVE THE SHOP?" -> [Leave]
+local function findLeaveShopButton()
     if not PlayerGui then return nil end
+    local leaveMap = { ["leave"] = true }
 
-    -- Full scan of enabled ScreenGuis only (skipping hidden GUIs for minimal CPU)
     for _, sg in ipairs(PlayerGui:GetChildren()) do
         if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
-            for _, desc in ipairs(sg:GetDescendants()) do
-                if matchesFindMatchText(desc) and isEffectivelyVisible(desc) then
-                    local btn = resolveClickableButton(desc)
-                    if btn and isEffectivelyVisible(btn) and not buttonHasIgnoredState(btn) then
-                        cachedButton = btn
-                        return btn
+            local hasLeaveModal = screenGuiContainsVisibleText(sg, "leave the shop")
+                or screenGuiContainsVisibleText(sg, "offers are gone once you leave")
+            if hasLeaveModal then
+                local btn = findVisibleButtonByExactTextInGui(sg, leaveMap)
+                if btn then
+                    return btn
+                end
+            end
+        end
+    end
+    return nil
+end
+
+--// Step 1 Detector: "Village Shop!" -> Red [X] Close Button (supports icon-only ImageButtons!)
+local function findShopPanelAncestor(label, sg)
+    local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+    local curr = label.Parent
+    while curr and curr ~= sg and curr ~= PlayerGui do
+        if curr:IsA("GuiObject") then
+            local sz = curr.AbsoluteSize
+            -- Pick the tightest enclosing Shop window Frame (avoid expanding into full-screen HUD wrappers)
+            if sz.X >= 220 and sz.Y >= 140 and not (sz.X >= vp.X * 0.94 and sz.Y >= vp.Y * 0.94) then
+                return curr
+            end
+        end
+        curr = curr.Parent
+    end
+    return label.Parent or sg
+end
+
+local function nameMatchesClose(name)
+    local lower = string.lower(name)
+    if lower == "x" or lower == "close" or lower == "exit" then
+        return true
+    end
+    for i = 1, #CLOSE_BUTTON_NAMES do
+        if string.find(lower, CLOSE_BUTTON_NAMES[i], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function findVillageShopCloseButton()
+    if not PlayerGui then return nil end
+
+    for _, sg in ipairs(PlayerGui:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
+            local hasShop, shopTitleLbl = screenGuiContainsVisibleText(sg, "village shop")
+            if not hasShop then
+                hasShop, shopTitleLbl = screenGuiContainsVisibleText(sg, "scarlet ore")
+            end
+
+            if hasShop and shopTitleLbl then
+                local panel = findShopPanelAncestor(shopTitleLbl, sg)
+                local pPos  = panel:IsA("GuiObject") and panel.AbsolutePosition or Vector2.new(0, 0)
+                local pSize = panel:IsA("GuiObject") and panel.AbsoluteSize
+                    or (Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720))
+
+                local titlePos  = shopTitleLbl.AbsolutePosition
+                local titleSize = shopTitleLbl.AbsoluteSize
+                local titleRightX  = titlePos.X + titleSize.X
+                local titleCenterY = titlePos.Y + titleSize.Y * 0.5
+
+                local bestBtn   = nil
+                local bestScore = -1
+
+                local function evaluateList(list, strictProximity)
+                    for _, desc in ipairs(list) do
+                        if desc:IsA("GuiButton") and isEffectivelyVisible(desc) then
+                            local texts = getButtonNormalizedTexts(desc)
+                            local isTextX = false
+                            local hasOtherText = false
+
+                            for _, t in ipairs(texts) do
+                                if t == "x" or t == "×" or t == "✕" then
+                                    isTextX = true
+                                elseif t ~= "" then
+                                    -- Reject ANY button with non-X text (offer cards, "+", "P", "i", "Leave", "Stay", etc.)
+                                    hasOtherText = true
+                                end
+                            end
+
+                            if not hasOtherText then
+                                local sz = desc.AbsoluteSize
+                                local ps = desc.AbsolutePosition
+                                local cx = ps.X + sz.X * 0.5
+                                local cy = ps.Y + sz.Y * 0.5
+                                local aspect = math.max(sz.X / math.max(sz.Y, 1), sz.Y / math.max(sz.X, 1))
+                                local isSquareIcon = aspect <= 1.75 and sz.X >= 22 and sz.X <= 160 and sz.Y >= 22 and sz.Y <= 160
+                                local inUpperRight = cx >= (pPos.X + pSize.X * 0.50) and cy <= (pPos.Y + pSize.Y * 0.48)
+                                local nearShopTitle = cx >= (titleRightX - 40)
+                                    and cx <= (pPos.X + pSize.X + 90)
+                                    and math.abs(cy - titleCenterY) <= math.max(pSize.Y * 0.40, 110)
+
+                                if not strictProximity or nearShopTitle or inUpperRight then
+                                    local score = 0
+                                    if isTextX then score += 1000 end
+                                    if nameMatchesClose(desc.Name) then score += 800 end
+                                    if desc.Parent and nameMatchesClose(desc.Parent.Name) then score += 500 end
+                                    if isSquareIcon and inUpperRight then score += 450 end
+                                    if isSquareIcon and nearShopTitle then score += 350 end
+
+                                    if score >= 450 then
+                                        score += (cx - cy) * 0.05
+                                        if score > bestScore then
+                                            bestScore = score
+                                            bestBtn = desc
+                                        end
+                                    end
+                                end
+                            end
+                        end
                     end
+                end
+
+                evaluateList(panel:GetDescendants(), false)
+                if not bestBtn and panel.Parent and panel.Parent ~= PlayerGui then
+                    evaluateList(panel.Parent:GetDescendants(), true)
+                end
+
+                if bestBtn then
+                    return bestBtn
                 end
             end
         end
@@ -234,7 +344,60 @@ local function findVisibleFindMatchButton()
     return nil
 end
 
---// Check if match-end screen still shows "Waiting for Players: 0/..." (safe retry signal)
+--// Step 3 Detector: "VICTORY!!!" / "DEFEAT" End Screen -> Green [Next] Button
+local function findNextButton()
+    if not PlayerGui then return nil end
+    local nextMap = { ["next"] = true }
+    local fallbackBtn = nil
+
+    for _, sg in ipairs(PlayerGui:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
+            local btn = findVisibleButtonByExactTextInGui(sg, nextMap)
+            if btn then
+                -- Strongly prefer Next button belonging to Victory / Defeat / Rewards / XP screen
+                local isEndScreen = screenGuiContainsVisibleText(sg, "victory")
+                    or screenGuiContainsVisibleText(sg, "defeat")
+                    or screenGuiContainsVisibleText(sg, "waves completed")
+                    or screenGuiContainsVisibleText(sg, "total time")
+                    or screenGuiContainsVisibleText(sg, "xp progress")
+                if isEndScreen then
+                    return btn
+                end
+                fallbackBtn = fallbackBtn or btn
+            end
+        end
+    end
+
+    return fallbackBtn
+end
+
+--// Step 4 Detector: Top Match Bar -> Blue [Find Match] Button
+local function buttonHasIgnoredMatchState(btn)
+    local texts = getButtonNormalizedTexts(btn)
+    for _, t in ipairs(texts) do
+        for i = 1, #FIND_MATCH_IGNORE_TEXTS do
+            if string.find(t, FIND_MATCH_IGNORE_TEXTS[i], 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function findMatchButton()
+    if not PlayerGui then return nil end
+
+    for _, sg in ipairs(PlayerGui:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
+            local btn = findVisibleButtonByExactTextInGui(sg, FIND_MATCH_TEXTS)
+            if btn and not buttonHasIgnoredMatchState(btn) then
+                return btn
+            end
+        end
+    end
+    return nil
+end
+
 local function isWaitingZeroPlayers(btn)
     local sg = getAncestorScreenGui(btn)
     if not sg then return nil end
@@ -250,7 +413,7 @@ local function isWaitingZeroPlayers(btn)
     return nil
 end
 
---// Multi-Layer Single-Shot Click Engine (Zero Double-Click Toggle Bug)
+--// Multi-Layer Click Engine (Accurate on Mobile + PC, Zero Double-Toggle Bug)
 local function fireSignalConnections(signal)
     if not fnGetConnections then return false end
     local ok, conns = pcall(fnGetConnections, signal)
@@ -286,40 +449,81 @@ local function getButtonScreenCenter(btn)
     return math.floor(cx + 0.5), math.floor(cy + 0.5)
 end
 
-local function clickGuiButton(btn)
+local function sendNativeTap(btn)
+    if not VirtualInputManager then return false end
+    local cx, cy = getButtonScreenCenter(btn)
+    local okDown = pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+    end)
+    task.wait(0.06)
+    local okUp = pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+    end)
+    return okDown and okUp
+end
+
+local function clickGuiButton(btn, isToggleButton)
     if not btn or not btn.Parent then return false end
 
-    -- Layer 1: Fire ONLY the active bound Roblox button signal (avoids double-clicking toggles)
-    if fnGetConnections then
-        if fireSignalConnections(btn.Activated) then return true end
-        if fireSignalConnections(btn.MouseButton1Click) then return true end
-        if fireSignalConnections(btn.MouseButton1Down) then
-            fireSignalConnections(btn.MouseButton1Up)
+    if isToggleButton then
+        -- Single-shot strategy for Find Match (prevents double-click un-queuing)
+        if fnGetConnections then
+            local hasAct = false
+            local hasClk = false
+            pcall(function()
+                local c1 = fnGetConnections(btn.Activated)
+                hasAct = type(c1) == "table" and #c1 > 0
+            end)
+            pcall(function()
+                local c2 = fnGetConnections(btn.MouseButton1Click)
+                hasClk = type(c2) == "table" and #c2 > 0
+            end)
+
+            if hasClk and not hasAct then
+                if fireSignalConnections(btn.MouseButton1Click) then return true end
+            elseif hasAct and not hasClk then
+                if fireSignalConnections(btn.Activated) then return true end
+            elseif hasAct and hasClk then
+                -- Both exist (often sound + logic): send single native tap so Roblox runs both once cleanly
+                if sendNativeTap(btn) then return true end
+                if fireSignalConnections(btn.MouseButton1Click) then return true end
+            end
+        end
+
+        if sendNativeTap(btn) then return true end
+
+        if fnFireSignal then
+            if pcall(fnFireSignal, btn.MouseButton1Click) then return true end
+            if pcall(fnFireSignal, btn.Activated) then return true end
+        end
+    else
+        -- Modal close / Leave / Next: try Luau signals, then verify & fallback to native tap if still visible
+        local fired = false
+        if fnGetConnections then
+            if fireSignalConnections(btn.MouseButton1Click) then fired = true end
+            if fireSignalConnections(btn.Activated) then fired = true end
+            if not fired and fireSignalConnections(btn.MouseButton1Down) then
+                fireSignalConnections(btn.MouseButton1Up)
+                fired = true
+            end
+        elseif fnFireSignal then
+            if pcall(fnFireSignal, btn.MouseButton1Click) then fired = true end
+            if pcall(fnFireSignal, btn.Activated) then fired = true end
+        end
+
+        if fired then
+            -- Brief check: if UI used InputBegan instead of Click/Activated, follow up with native tap
+            task.wait(0.14)
+            if btn and btn.Parent and isEffectivelyVisible(btn) then
+                sendNativeTap(btn)
+            end
             return true
         end
+
+        if sendNativeTap(btn) then return true end
     end
 
-    -- Layer 2: Accurate VirtualInputManager tap/click using GuiService:GetGuiInset()
-    if VirtualInputManager then
-        local cx, cy = getButtonScreenCenter(btn)
-        local okDown = pcall(function()
-            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-        end)
-        task.wait(0.05)
-        local okUp = pcall(function()
-            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
-        end)
-        if okDown and okUp then
-            return true
-        end
-    end
-
-    -- Layer 3: Fallback firesignal or GuiService Return key
-    if fnFireSignal then
-        if pcall(fnFireSignal, btn.Activated) then return true end
-        if pcall(fnFireSignal, btn.MouseButton1Click) then return true end
-    end
-
+    -- Final fallback: GuiService selection + Return key
     if VirtualInputManager then
         local okKey = pcall(function()
             GuiService.SelectedObject = btn
@@ -334,16 +538,45 @@ local function clickGuiButton(btn)
     return false
 end
 
+--// Resolve Current Active Step in Exact Priority Order:
+--   Priority 1: "LEAVE THE SHOP?" modal -> [Leave]   (foreground modal over Shop)
+--   Priority 2: "Village Shop!"         -> [X]       (opens Leave Shop confirmation)
+--   Priority 3: "VICTORY / DEFEAT"      -> [Next]    (advances to post-match bar)
+--   Priority 4: Post-Match Bar          -> [Find Match]
+local function detectCurrentStep()
+    local leaveBtn = findLeaveShopButton()
+    if leaveBtn then
+        return "LEAVE", "Step 2: Leave Shop", leaveBtn, false
+    end
+
+    local shopCloseBtn = findVillageShopCloseButton()
+    if shopCloseBtn then
+        return "SHOP_X", "Step 1: Shop [X]", shopCloseBtn, false
+    end
+
+    local nextBtn = findNextButton()
+    if nextBtn then
+        return "NEXT", "Step 3: Click Next", nextBtn, false
+    end
+
+    local fmBtn = findMatchButton()
+    if fmBtn then
+        return "FIND_MATCH", "Step 4: Find Match", fmBtn, true
+    end
+
+    return nil, nil, nil, false
+end
+
 --// HUD Status Sync
 local function refreshHud()
     if hudRefs.Title then
-        hudRefs.Title.Text = isEnabled and "AUTO FIND MATCH [ON]" or "AUTO FIND MATCH [OFF]"
+        hudRefs.Title.Text = isEnabled and "AUTO MATCH LOOP [ON]" or "AUTO MATCH LOOP [OFF]"
         hudRefs.Title.TextColor3 = isEnabled
             and Color3.fromRGB(56, 189, 248)
             or Color3.fromRGB(160, 168, 180)
     end
     if hudRefs.Status then
-        hudRefs.Status.Text = string.format("%s | Clicks: %d", lastStatusText, clickCount)
+        hudRefs.Status.Text = string.format("%s | #%d", lastStatusText, totalClicks)
     end
     if hudRefs.ToggleBtn then
         hudRefs.ToggleBtn.Text = isEnabled and "STOP" or "START"
@@ -420,8 +653,8 @@ local function buildHUD()
 
     local frame = Instance.new("Frame")
     frame.Name = "Main"
-    frame.Size = UDim2.fromOffset(210, 76)
-    frame.Position = UDim2.new(1, -224, 0, 74)
+    frame.Size = UDim2.fromOffset(220, 76)
+    frame.Position = UDim2.new(1, -234, 0, 74)
     frame.BackgroundColor3 = Color3.fromRGB(16, 20, 28)
     frame.BackgroundTransparency = 0.12
     frame.BorderSizePixel = 0
@@ -444,7 +677,7 @@ local function buildHUD()
     title.TextSize = 11
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.TextColor3 = Color3.fromRGB(56, 189, 248)
-    title.Text = "AUTO FIND MATCH [ON]"
+    title.Text = "AUTO MATCH LOOP [ON]"
     title.Parent = frame
     hudRefs.Title = title
 
@@ -473,12 +706,12 @@ local function buildHUD()
     statusLbl.TextSize = 10
     statusLbl.TextXAlignment = Enum.TextXAlignment.Left
     statusLbl.TextColor3 = Color3.fromRGB(220, 230, 240)
-    statusLbl.Text = "Scanning... | Clicks: 0"
+    statusLbl.Text = "Waiting for match end... | #0"
     statusLbl.Parent = frame
     hudRefs.Status = statusLbl
 
     local toggleBtn = Instance.new("TextButton")
-    toggleBtn.Size = UDim2.fromOffset(92, 22)
+    toggleBtn.Size = UDim2.fromOffset(96, 22)
     toggleBtn.Position = UDim2.fromOffset(8, 46)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(190, 56, 64)
     toggleBtn.BorderSizePixel = 0
@@ -497,29 +730,29 @@ local function buildHUD()
     end))
 
     local clickNowBtn = Instance.new("TextButton")
-    clickNowBtn.Size = UDim2.fromOffset(94, 22)
-    clickNowBtn.Position = UDim2.fromOffset(108, 46)
+    clickNowBtn.Size = UDim2.fromOffset(100, 22)
+    clickNowBtn.Position = UDim2.fromOffset(112, 46)
     clickNowBtn.BackgroundColor3 = Color3.fromRGB(37, 130, 210)
     clickNowBtn.BorderSizePixel = 0
     clickNowBtn.Font = Enum.Font.GothamSemibold
     clickNowBtn.TextSize = 10
     clickNowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    clickNowBtn.Text = "CLICK NOW"
+    clickNowBtn.Text = "RUN STEP"
     clickNowBtn.Parent = frame
     Instance.new("UICorner", clickNowBtn).CornerRadius = UDim.new(0, 5)
 
     trackConn(clickNowBtn.MouseButton1Click:Connect(function()
-        local btn = findVisibleFindMatchButton()
+        local stepKey, stepLabel, btn, isToggle = detectCurrentStep()
         if btn then
-            if clickGuiButton(btn) then
-                clickCount += 1
+            if clickGuiButton(btn, isToggle) then
+                totalClicks += 1
                 lastClickTime = os.clock()
-                lastStatusText = "Manual clicked!"
+                lastStatusText = "Manual: " .. stepLabel
             else
-                lastStatusText = "Click failed"
+                lastStatusText = "Click failed: " .. tostring(stepKey)
             end
         else
-            lastStatusText = "Button not visible"
+            lastStatusText = "No target UI visible"
         end
         refreshHud()
     end))
@@ -528,7 +761,7 @@ local function buildHUD()
     refreshHud()
 end
 
---// Anti-AFK Listener (keeps session alive while auto-matching)
+--// Anti-AFK Listener
 if CONFIG.AntiAFK and VirtualUser then
     trackConn(LocalPlayer.Idled:Connect(function()
         if not isAlive or not isEnabled then return end
@@ -552,57 +785,68 @@ trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     end
 end))
 
---// Main Watcher Loop (Low-CPU Polling with Zero-Toggle Guard)
+--// Main 4-Step End-of-Match State Machine Loop
 task.spawn(function()
     while isAlive do
         if isEnabled then
-            local btn = findVisibleFindMatchButton()
+            local stepKey, stepLabel, btn, isToggle = detectCurrentStep()
             local now = os.clock()
 
-            if btn then
-                if firstSeenAt == 0 then
-                    firstSeenAt = now
-                    clicksThisShow = 0
-                    lastStatusText = "Found! Waiting..."
+            if stepKey and btn then
+                if stepKey ~= lastStepKey then
+                    lastStepKey = stepKey
+                    stepFirstSeenAt = now
+                    if stepKey == "FIND_MATCH" then
+                        findMatchClicks = 0
+                    end
+                    lastStatusText = stepLabel .. "..."
                     refreshHud()
-                elseif (now - firstSeenAt) >= CONFIG.SettleDelay then
-                    local waitingZero = isWaitingZeroPlayers(btn)
+                elseif (now - stepFirstSeenAt) >= CONFIG.SettleDelay then
                     local shouldClick = false
 
-                    if clicksThisShow == 0 then
-                        -- First click when "Find Match" appears (skip if already queued > 0)
-                        shouldClick = (waitingZero ~= false)
-                    elseif waitingZero == true
-                        and clicksThisShow < CONFIG.MaxRetriesPerEnd
-                        and (now - lastClickTime) >= CONFIG.RetryCooldown
-                    then
-                        -- Retry only if still showing "Waiting for Players: 0/..."
-                        shouldClick = true
+                    if stepKey == "FIND_MATCH" then
+                        local waitingZero = isWaitingZeroPlayers(btn)
+                        if findMatchClicks == 0 then
+                            shouldClick = (waitingZero ~= false)
+                        elseif waitingZero == true
+                            and findMatchClicks < CONFIG.FindMatchMaxRetries
+                            and (now - lastClickTime) >= CONFIG.FindMatchRetryDelay
+                        then
+                            shouldClick = true
+                        elseif findMatchClicks > 0 and waitingZero == false and lastStatusText ~= "Queued! Waiting..." then
+                            lastStatusText = "Queued! Waiting..."
+                            refreshHud()
+                        end
+                    else
+                        -- Steps 1-3 (Shop X -> Leave -> Next): click cleanly on StepCooldown until UI advances
+                        if (now - lastClickTime) >= CONFIG.StepCooldown then
+                            shouldClick = true
+                        end
                     end
 
                     if shouldClick then
-                        lastStatusText = "Clicking..."
+                        lastStatusText = "Click -> " .. stepLabel
                         refreshHud()
 
-                        local ok = clickGuiButton(btn)
+                        local ok = clickGuiButton(btn, isToggle)
                         lastClickTime = os.clock()
-                        clicksThisShow += 1
-                        if ok then
-                            clickCount += 1
-                            lastStatusText = "Clicked Find Match!"
-                        else
-                            lastStatusText = "Retry pending..."
+                        if stepKey == "FIND_MATCH" then
+                            findMatchClicks += 1
                         end
-                        refreshHud()
-                    elseif clicksThisShow > 0 and waitingZero == false and lastStatusText ~= "Queued! Waiting..." then
-                        lastStatusText = "Queued! Waiting..."
+                        if ok then
+                            totalClicks += 1
+                            lastStatusText = "Done: " .. stepLabel
+                        else
+                            lastStatusText = "Retry: " .. stepLabel
+                        end
                         refreshHud()
                     end
                 end
             else
-                if firstSeenAt ~= 0 or lastStatusText ~= "Waiting for match end..." then
-                    firstSeenAt = 0
-                    clicksThisShow = 0
+                if lastStepKey ~= "" or lastStatusText ~= "Waiting for match end..." then
+                    lastStepKey = ""
+                    stepFirstSeenAt = 0
+                    findMatchClicks = 0
                     lastStatusText = "Waiting for match end..."
                     refreshHud()
                 end
@@ -632,16 +876,16 @@ function API.Toggle()
     if isEnabled then API.Stop() else API.Start() end
 end
 
-function API.ClickNow()
-    local btn = findVisibleFindMatchButton()
-    if btn and clickGuiButton(btn) then
-        clickCount += 1
+function API.RunStepNow()
+    local stepKey, stepLabel, btn, isToggle = detectCurrentStep()
+    if btn and clickGuiButton(btn, isToggle) then
+        totalClicks += 1
         lastClickTime = os.clock()
-        lastStatusText = "Clicked!"
+        lastStatusText = "Manual: " .. stepLabel
         refreshHud()
-        return true
+        return stepKey
     end
-    return false
+    return nil
 end
 
 function API.ToggleHUD()
@@ -668,4 +912,4 @@ _G.AutoFindMatch = API
 
 --// Boot
 buildHUD()
-print("[AutoFindMatch] Active | Press F8 to toggle HUD | Waiting for 'Find Match' button...")
+print("[AutoFindMatch] Active (Shop [X] -> Leave -> Next -> Find Match) | F8 toggles HUD.")
