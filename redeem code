@@ -49,6 +49,8 @@ local CONFIG = {
     -- Built-in code list (new active codes first, then creator & milestone codes; add more here or paste in HUD)
     Codes = {
         -- Latest / Priority Codes
+        "SWORDSMITH",
+        "NIGHTMAREARENA",
         "2BILLIONAA",
         "MILLIONFAVES",
         "APRILFOOLS",
@@ -56,24 +58,10 @@ local CONFIG = {
         "2MILLIONFAVES",
         "AACOMEBACK",
         "CELESTIALCOMPASSU21",
-        -- Evergreen / Creator Codes
-        "SUBTOKELVINGTS",
-        "SUBTOBLAMSPOT",
-        "TOADBOIGAMING",
-        "KINGLUFFY",
-        "NOCLYPSO",
-        "FICTIOISREAL",
-        -- Common / Milestone / Event Codes (automatically skipped if expired)
         "RELEASE",
-        "MERRYCHRISTMAS",
         "HAPPYHOLIDAYS",
-        "HOLIDAYS2024",
-        "NEWYEAR2025",
         "SHUTDOWNSORRY",
         "SORRY4SHUTDOWN",
-        "SINS",
-        "SINS2",
-        "ASSASSIN",
         "UPDATES20",
         "UPDATE21",
         "DUNGEONS",
