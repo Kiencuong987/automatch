@@ -1,0 +1,838 @@
+-- d:\tool reg roblox\auto_redeem_codes.lua
+-- Anime Adventures Auto Redeem All Codes — Dual-Engine (Remote + UI Fallback, PC + Mobile)
+-- Runtime: Roblox Luau (Client Environment)
+-- Features: Auto-Discovers `endpoints.client_to_server.redeem_code` Remote + UI Fallback,
+--           Rate-Limit Backoff, Per-Account Redeemed Cache, Optional Remote URL Fetch,
+--           Mobile+PC Draggable HUD with Live Progress & In-Game Paste Box for New Codes.
+
+-- Clean up previous instance if re-executed
+if _G.AutoRedeemCodes and type(_G.AutoRedeemCodes.Destroy) == "function" then
+    pcall(_G.AutoRedeemCodes.Destroy)
+end
+
+--// Services
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService       = game:GetService("HttpService")
+local GuiService        = game:GetService("GuiService")
+local UserInputService  = game:GetService("UserInputService")
+local Workspace         = game:GetService("Workspace")
+local CoreGui           = game:GetService("CoreGui")
+
+local okVim, VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
+if not okVim then VirtualInputManager = nil end
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui", 15)
+
+--// Optional runtime capabilities
+local fnGetHui         = (type(gethui) == "function" and gethui) or nil
+local fnGetConnections = (type(getconnections) == "function" and getconnections) or nil
+local fnFireSignal     = (type(firesignal) == "function" and firesignal) or nil
+local fnIsFile         = (type(isfile) == "function" and isfile) or nil
+local fnReadFile       = (type(readfile) == "function" and readfile) or nil
+local fnWriteFile      = (type(writefile) == "function" and writefile) or nil
+local fnDelFile        = (type(delfile) == "function" and delfile) or nil
+
+--// Configuration
+local CONFIG = {
+    AutoStart           = true,  -- Start redeeming immediately when executed
+    DelayBetweenCodes   = 0.85,  -- Seconds between redemptions (avoids server throttle)
+    RateLimitBackoff    = 2.0,   -- Extra wait if server says "too fast / cooldown"
+    SkipAlreadyRedeemed = true,  -- Skip codes cached as redeemed/expired for this account
+    PreferredMode       = "Auto",-- "Auto" (Remote then UI) | "Remote" | "UI"
+    ShowHUD             = true,
+    -- Optional: raw URL containing codes (1 per line or comma-separated) to merge automatically
+    -- Example: "https://raw.githubusercontent.com/<user>/<repo>/main/aa_codes.txt"
+    RemoteCodesURL      = "",
+
+    -- Built-in code list (new active codes first, then creator & milestone codes; add more here or paste in HUD)
+    Codes = {
+        -- Latest / Priority Codes
+        "2BILLIONAA",
+        "MILLIONFAVES",
+        "APRILFOOLS",
+        "SUMMERCOMEBACK",
+        "2MILLIONFAVES",
+        "AACOMEBACK",
+        "CELESTIALCOMPASSU21",
+        -- Evergreen / Creator Codes
+        "SUBTOKELVINGTS",
+        "SUBTOBLAMSPOT",
+        "TOADBOIGAMING",
+        "KINGLUFFY",
+        "NOCLYPSO",
+        "FICTIOISREAL",
+        -- Common / Milestone / Event Codes (automatically skipped if expired)
+        "RELEASE",
+        "MERRYCHRISTMAS",
+        "HAPPYHOLIDAYS",
+        "HOLIDAYS2024",
+        "NEWYEAR2025",
+        "SHUTDOWNSORRY",
+        "SORRY4SHUTDOWN",
+        "SINS",
+        "SINS2",
+        "ASSASSIN",
+        "UPDATES20",
+        "UPDATE21",
+        "DUNGEONS",
+        "SUMMER2024",
+    },
+}
+
+local CACHE_FILE = "aa_redeemed_codes_" .. tostring(LocalPlayer.UserId) .. ".json"
+
+--// State
+local isAlive        = true
+local isRunning      = false
+local runToken       = 0
+local connections    = {}
+local hudGui         = nil
+local hudRefs        = {}
+local redeemedCache  = {} -- [UPPER_CODE] = status string
+local customCodes    = {}
+
+local stats = {
+    Current   = 0,
+    Total     = 0,
+    Redeemed  = 0,
+    Skipped   = 0,
+    Failed    = 0,
+    LastCode  = "-",
+    LastMsg   = "Ready",
+    Engine    = "Detecting...",
+}
+
+local function trackConn(conn)
+    connections[#connections + 1] = conn
+    return conn
+end
+
+--// Persistence (Per-Account Cache)
+local function loadCache()
+    if not (fnIsFile and fnReadFile) then return end
+    local okExists, exists = pcall(fnIsFile, CACHE_FILE)
+    if not okExists or not exists then return end
+    local okRead, raw = pcall(fnReadFile, CACHE_FILE)
+    if not okRead or type(raw) ~= "string" or raw == "" then return end
+    local okDec, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+    if okDec and type(decoded) == "table" then
+        redeemedCache = decoded
+    end
+end
+
+local function saveCache()
+    if not fnWriteFile then return end
+    local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, redeemedCache)
+    if okEnc and type(encoded) == "string" then
+        pcall(fnWriteFile, CACHE_FILE, encoded)
+    end
+end
+
+local function clearCache()
+    table.clear(redeemedCache)
+    if fnIsFile and fnDelFile then
+        local okExists, exists = pcall(fnIsFile, CACHE_FILE)
+        if okExists and exists then
+            pcall(fnDelFile, CACHE_FILE)
+        end
+    end
+end
+
+--// Text & Code List Parsing
+local function normalizeText(raw)
+    if type(raw) ~= "string" or raw == "" then return "" end
+    local clean = string.gsub(raw, "<[^>]->", "")
+    clean = string.gsub(clean, "^%s+", "")
+    clean = string.gsub(clean, "%s+$", "")
+    clean = string.gsub(clean, "%s+", " ")
+    return string.lower(clean)
+end
+
+local function parseCodesFromText(rawText)
+    local list = {}
+    if type(rawText) ~= "string" or rawText == "" then return list end
+    -- Split by newlines, commas, semicolons, or whitespace
+    for token in string.gmatch(rawText, "[^%s,;|\r\n]+") do
+        local cleaned = string.gsub(token, "^[\"']+", "")
+        cleaned = string.gsub(cleaned, "[\"']+$", "")
+        if #cleaned >= 2 and #cleaned <= 48 and not string.match(cleaned, "^#") then
+            list[#list + 1] = cleaned
+        end
+    end
+    return list
+end
+
+local function fetchRemoteCodes()
+    if CONFIG.RemoteCodesURL == "" then return {} end
+    local ok, body = pcall(function()
+        return game:HttpGet(CONFIG.RemoteCodesURL)
+    end)
+    if ok and type(body) == "string" and #body > 0 then
+        return parseCodesFromText(body)
+    end
+    return {}
+end
+
+local function buildDeduplicatedCodeList(extraCodes)
+    local seen = {}
+    local finalList = {}
+
+    local function pushList(src)
+        if type(src) ~= "table" then return end
+        for _, code in ipairs(src) do
+            if type(code) == "string" then
+                local trimmed = string.gsub(code, "^%s+", "")
+                trimmed = string.gsub(trimmed, "%s+$", "")
+                local key = string.upper(trimmed)
+                if #trimmed >= 2 and not seen[key] then
+                    seen[key] = true
+                    finalList[#finalList + 1] = trimmed
+                end
+            end
+        end
+    end
+
+    pushList(extraCodes)
+    pushList(customCodes)
+    pushList(fetchRemoteCodes())
+    pushList(CONFIG.Codes)
+
+    return finalList
+end
+
+--// Engine A: Auto-Discover Anime Adventures Redeem Remote
+local cachedRemote = nil
+
+local function findRedeemRemote()
+    if cachedRemote and cachedRemote.Parent then
+        return cachedRemote
+    end
+
+    -- 1. Exact known Anime Adventures path: ReplicatedStorage.endpoints.client_to_server.redeem_code
+    local endpoints = ReplicatedStorage:FindFirstChild("endpoints")
+    if endpoints then
+        local c2s = endpoints:FindFirstChild("client_to_server")
+        if c2s then
+            local direct = c2s:FindFirstChild("redeem_code")
+                or c2s:FindFirstChild("RedeemCode")
+                or c2s:FindFirstChild("redeemCode")
+            if direct and (direct:IsA("RemoteFunction") or direct:IsA("RemoteEvent")) then
+                cachedRemote = direct
+                return direct
+            end
+        end
+    end
+
+    -- 2. Recursive fallback scan across ReplicatedStorage
+    local best = nil
+    local bestScore = 0
+
+    for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+        if desc:IsA("RemoteFunction") or desc:IsA("RemoteEvent") then
+            local lower = string.lower(desc.Name)
+            local score = 0
+            if lower == "redeem_code" or lower == "redeemcode" then
+                score = 100
+            elseif string.find(lower, "redeem", 1, true) and string.find(lower, "code", 1, true) then
+                score = 90
+            elseif lower == "usecode" or lower == "use_code" or lower == "entercode" or lower == "submitcode" then
+                score = 80
+            elseif string.find(lower, "promo", 1, true) and string.find(lower, "code", 1, true) then
+                score = 75
+            elseif string.find(lower, "redeem", 1, true) then
+                local parentLower = desc.Parent and string.lower(desc.Parent.Name) or ""
+                if string.find(parentLower, "code", 1, true) or string.find(parentLower, "client_to_server", 1, true) then
+                    score = 70
+                end
+            end
+
+            if desc:IsA("RemoteFunction") and score > 0 then
+                score += 5 -- Prefer RemoteFunction for explicit return status
+            end
+
+            if score > bestScore then
+                bestScore = score
+                best = desc
+            end
+        end
+    end
+
+    cachedRemote = best
+    return best
+end
+
+local function classifyResponse(res1, res2)
+    local combined = ""
+    if type(res1) == "string" then combined ..= " " .. res1 end
+    if type(res2) == "string" then combined ..= " " .. res2 end
+    if type(res1) == "table" then
+        for _, v in pairs(res1) do
+            if type(v) == "string" then combined ..= " " .. v end
+        end
+    end
+    local lower = string.lower(combined)
+
+    if string.find(lower, "slow", 1, true) or string.find(lower, "wait", 1, true)
+        or string.find(lower, "cooldown", 1, true) or string.find(lower, "rate", 1, true)
+        or string.find(lower, "too fast", 1, true)
+    then
+        return "RATELIMIT", combined
+    end
+
+    if string.find(lower, "already", 1, true) or string.find(lower, "used", 1, true) then
+        return "ALREADY", combined
+    end
+
+    if string.find(lower, "expired", 1, true) or string.find(lower, "invalid", 1, true)
+        or string.find(lower, "not found", 1, true) or string.find(lower, "doesn't exist", 1, true)
+        or string.find(lower, "does not exist", 1, true) or string.find(lower, "wrong", 1, true)
+        or string.find(lower, "error", 1, true) or res1 == false
+    then
+        return "EXPIRED", combined
+    end
+
+    if string.find(lower, "success", 1, true) or string.find(lower, "redeem", 1, true)
+        or string.find(lower, "claim", 1, true) or string.find(lower, "reward", 1, true)
+        or res1 == true
+    then
+        return "OK", combined
+    end
+
+    return "SENT", combined
+end
+
+local function redeemViaRemote(remote, code)
+    if remote:IsA("RemoteFunction") then
+        local ok, r1, r2 = pcall(function()
+            return remote:InvokeServer(code)
+        end)
+        if not ok then
+            return "ERROR", tostring(r1)
+        end
+        return classifyResponse(r1, r2)
+    elseif remote:IsA("RemoteEvent") then
+        local ok, err = pcall(function()
+            remote:FireServer(code)
+        end)
+        if not ok then
+            return "ERROR", tostring(err)
+        end
+        return "SENT", "Fired"
+    end
+    return "ERROR", "Unsupported remote"
+end
+
+--// Engine B: UI Fallback Redeemer (Finds Open Codes Box + Redeem Button in PlayerGui)
+local function isEffectivelyVisible(guiObj)
+    if not guiObj or not guiObj.Parent or not guiObj:IsDescendantOf(PlayerGui) then return false end
+    local curr = guiObj
+    while curr and curr ~= PlayerGui do
+        if curr:IsA("ScreenGui") then
+            if not curr.Enabled then return false end
+        elseif curr:IsA("GuiObject") then
+            if not curr.Visible then return false end
+        end
+        curr = curr.Parent
+    end
+    local sz = guiObj.AbsoluteSize
+    return sz.X >= 8 and sz.Y >= 8
+end
+
+local function findCodesUI()
+    if not PlayerGui then return nil, nil end
+
+    for _, sg in ipairs(PlayerGui:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg ~= hudGui then
+            local box = nil
+            local redeemBtn = nil
+
+            for _, desc in ipairs(sg:GetDescendants()) do
+                if desc:IsA("TextBox") and isEffectivelyVisible(desc) then
+                    local ph = normalizeText(desc.PlaceholderText)
+                    local nm = string.lower(desc.Name)
+                    if string.find(ph, "code", 1, true) or string.find(nm, "code", 1, true) then
+                        box = desc
+                    end
+                elseif (desc:IsA("TextButton") or desc:IsA("TextLabel")) and isEffectivelyVisible(desc) then
+                    local t = normalizeText(desc.Text)
+                    if t == "redeem" or t == "redeem code" or t == "claim" or t == "submit" or t == "enter" then
+                        local btn = desc:IsA("GuiButton") and desc or desc:FindFirstAncestorWhichIsA("GuiButton")
+                        if btn and isEffectivelyVisible(btn) then
+                            redeemBtn = btn
+                        end
+                    end
+                end
+            end
+
+            if box and redeemBtn then
+                return box, redeemBtn
+            end
+        end
+    end
+
+    return nil, nil
+end
+
+local function clickButtonSafe(btn)
+    if not btn or not btn.Parent then return false end
+    local fired = false
+
+    if fnGetConnections then
+        for _, sig in ipairs({ btn.MouseButton1Click, btn.Activated }) do
+            local ok, conns = pcall(fnGetConnections, sig)
+            if ok and type(conns) == "table" and #conns > 0 then
+                for _, c in ipairs(conns) do
+                    if type(c.Fire) == "function" then
+                        if pcall(c.Fire, c) then fired = true end
+                    elseif type(c.Function) == "function" then
+                        if pcall(c.Function) then fired = true end
+                    end
+                end
+                if fired then return true end
+            end
+        end
+    end
+
+    if fnFireSignal then
+        if pcall(fnFireSignal, btn.MouseButton1Click) then return true end
+        if pcall(fnFireSignal, btn.Activated) then return true end
+    end
+
+    if VirtualInputManager then
+        local pos = btn.AbsolutePosition
+        local sz  = btn.AbsoluteSize
+        local cx  = pos.X + sz.X * 0.5
+        local cy  = pos.Y + sz.Y * 0.5
+        local sg  = btn:FindFirstAncestorOfClass("ScreenGui")
+        if sg and not sg.IgnoreGuiInset then
+            local okInset, topLeft = pcall(GuiService.GetGuiInset, GuiService)
+            if okInset and topLeft then
+                cx += topLeft.X
+                cy += topLeft.Y
+            end
+        end
+        pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(math.floor(cx + 0.5), math.floor(cy + 0.5), 0, true, game, 1)
+            task.wait(0.05)
+            VirtualInputManager:SendMouseButtonEvent(math.floor(cx + 0.5), math.floor(cy + 0.5), 0, false, game, 1)
+        end)
+        return true
+    end
+
+    return false
+end
+
+local function redeemViaUI(code)
+    local box, btn = findCodesUI()
+    if not box or not btn then
+        return "NO_UI", "Open Codes menu first"
+    end
+    pcall(function()
+        box:CaptureFocus()
+        box.Text = code
+        box:ReleaseFocus(true)
+    end)
+    task.wait(0.08)
+    clickButtonSafe(btn)
+    return "SENT", "Submitted via UI"
+end
+
+--// HUD Sync
+local function refreshHud()
+    if hudRefs.Status then
+        hudRefs.Status.Text = string.format(
+            "%s (%d/%d)\nOK:%d | Skip:%d | Fail:%d | %s",
+            stats.LastMsg, stats.Current, stats.Total,
+            stats.Redeemed, stats.Skipped, stats.Failed, stats.Engine
+        )
+    end
+    if hudRefs.RunBtn then
+        hudRefs.RunBtn.Text = isRunning and "RUNNING..." or "REDEEM ALL"
+        hudRefs.RunBtn.BackgroundColor3 = isRunning
+            and Color3.fromRGB(185, 120, 24)
+            or Color3.fromRGB(22, 148, 102)
+    end
+end
+
+--// Core Batch Runner
+local function redeemSingleCode(code)
+    local mode = CONFIG.PreferredMode
+    local remote = (mode ~= "UI") and findRedeemRemote() or nil
+
+    if remote then
+        stats.Engine = "Remote:" .. remote.Name
+        local status, msg = redeemViaRemote(remote, code)
+        if status == "RATELIMIT" then
+            task.wait(CONFIG.RateLimitBackoff)
+            status, msg = redeemViaRemote(remote, code)
+        end
+        return status, msg
+    end
+
+    if mode ~= "Remote" then
+        stats.Engine = "UI Fallback"
+        return redeemViaUI(code)
+    end
+
+    stats.Engine = "No Remote"
+    return "ERROR", "Redeem remote not found"
+end
+
+local function runRedeemAll(extraCodes)
+    runToken += 1
+    local myToken = runToken
+    isRunning = true
+
+    -- Pull any codes pasted inside the HUD box
+    local pastedCodes = {}
+    if hudRefs.CodeBox and hudRefs.CodeBox.Text ~= "" then
+        pastedCodes = parseCodesFromText(hudRefs.CodeBox.Text)
+    end
+
+    local mergedExtra = {}
+    if type(extraCodes) == "table" then
+        for _, c in ipairs(extraCodes) do mergedExtra[#mergedExtra + 1] = c end
+    elseif type(extraCodes) == "string" then
+        for _, c in ipairs(parseCodesFromText(extraCodes)) do mergedExtra[#mergedExtra + 1] = c end
+    end
+    for _, c in ipairs(pastedCodes) do mergedExtra[#mergedExtra + 1] = c end
+
+    local codes = buildDeduplicatedCodeList(mergedExtra)
+    stats.Current  = 0
+    stats.Total    = #codes
+    stats.Redeemed = 0
+    stats.Skipped  = 0
+    stats.Failed   = 0
+    stats.LastMsg  = "Starting..."
+    refreshHud()
+
+    task.spawn(function()
+        local remote = findRedeemRemote()
+        stats.Engine = remote and ("Remote:" .. remote.Name) or "UI Fallback"
+        refreshHud()
+
+        for i = 1, #codes do
+            if not isAlive or not isRunning or myToken ~= runToken then
+                stats.LastMsg = "Stopped"
+                isRunning = false
+                refreshHud()
+                return
+            end
+
+            local code = codes[i]
+            local key  = string.upper(code)
+            stats.Current  = i
+            stats.LastCode = code
+
+            if CONFIG.SkipAlreadyRedeemed and redeemedCache[key] then
+                stats.Skipped += 1
+                stats.LastMsg = "Skip: " .. code
+                refreshHud()
+            else
+                stats.LastMsg = "Try: " .. code
+                refreshHud()
+
+                local status, detail = redeemSingleCode(code)
+                if status == "OK" or status == "SENT" then
+                    stats.Redeemed += 1
+                    redeemedCache[key] = status
+                    saveCache()
+                    stats.LastMsg = "OK: " .. code
+                elseif status == "ALREADY" then
+                    stats.Skipped += 1
+                    redeemedCache[key] = "ALREADY"
+                    saveCache()
+                    stats.LastMsg = "Used: " .. code
+                elseif status == "EXPIRED" then
+                    stats.Failed += 1
+                    redeemedCache[key] = "EXPIRED"
+                    saveCache()
+                    stats.LastMsg = "Expired: " .. code
+                elseif status == "NO_UI" then
+                    stats.Failed += 1
+                    stats.LastMsg = "Open Codes UI!"
+                    refreshHud()
+                    break
+                else
+                    stats.Failed += 1
+                    stats.LastMsg = "Err: " .. code
+                end
+
+                refreshHud()
+                if i < #codes then
+                    task.wait(CONFIG.DelayBetweenCodes)
+                end
+            end
+        end
+
+        if myToken == runToken then
+            isRunning = false
+            if stats.LastMsg ~= "Open Codes UI!" then
+                stats.LastMsg = "Done!"
+            end
+            refreshHud()
+            print(string.format(
+                "[AutoRedeemCodes] Finished | Total:%d | OK/Sent:%d | Skip:%d | Expired/Fail:%d | Engine:%s",
+                stats.Total, stats.Redeemed, stats.Skipped, stats.Failed, stats.Engine
+            ))
+        end
+    end)
+end
+
+--// Compact Mobile + PC Draggable HUD
+local function getGuiParent()
+    if fnGetHui then
+        local ok, hui = pcall(fnGetHui)
+        if ok and hui then return hui end
+    end
+    local okCore = pcall(function() return CoreGui.Name end)
+    if okCore then
+        local probe = Instance.new("Folder")
+        local okParent = pcall(function() probe.Parent = CoreGui end)
+        probe:Destroy()
+        if okParent then return CoreGui end
+    end
+    return PlayerGui
+end
+
+local function makeDraggable(dragHandle, targetFrame)
+    local dragging = false
+    local dragInput = nil
+    local dragStart = nil
+    local startPos = nil
+
+    trackConn(dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = targetFrame.Position
+            local endConn
+            endConn = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if endConn then endConn:Disconnect() end
+                end
+            end)
+        end
+    end))
+
+    trackConn(dragHandle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end))
+
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput and dragStart and startPos then
+            local delta = input.Position - dragStart
+            targetFrame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
+end
+
+local function buildHUD()
+    local parent = getGuiParent()
+    if not parent then return end
+
+    hudGui = Instance.new("ScreenGui")
+    hudGui.Name = "AutoRedeemCodesHUD"
+    hudGui.ResetOnSpawn = false
+    hudGui.IgnoreGuiInset = true
+    hudGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    hudGui.Enabled = CONFIG.ShowHUD
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Main"
+    frame.Size = UDim2.fromOffset(252, 146)
+    frame.Position = UDim2.new(0.5, -126, 0, 18)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 20, 28)
+    frame.BackgroundTransparency = 0.10
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Parent = hudGui
+
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(250, 204, 21)
+    stroke.Thickness = 1
+    stroke.Transparency = 0.35
+    stroke.Parent = frame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -28, 0, 22)
+    title.Position = UDim2.fromOffset(8, 4)
+    title.BackgroundTransparency = 1
+    title.Active = true
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 11
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = Color3.fromRGB(250, 204, 21)
+    title.Text = "AA AUTO REDEEM CODES"
+    title.Parent = frame
+
+    makeDraggable(title, frame)
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.fromOffset(18, 18)
+    closeBtn.Position = UDim2.new(1, -22, 0, 5)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(40, 46, 58)
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 10
+    closeBtn.TextColor3 = Color3.fromRGB(220, 225, 235)
+    closeBtn.Text = "X"
+    closeBtn.Parent = frame
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 4)
+    trackConn(closeBtn.MouseButton1Click:Connect(function()
+        if hudGui then hudGui.Enabled = false end
+    end))
+
+    local statusLbl = Instance.new("TextLabel")
+    statusLbl.Size = UDim2.new(1, -16, 0, 30)
+    statusLbl.Position = UDim2.fromOffset(8, 26)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Font = Enum.Font.Code
+    statusLbl.TextSize = 10
+    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statusLbl.TextYAlignment = Enum.TextYAlignment.Top
+    statusLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
+    statusLbl.Text = "Ready (0/0)\nOK:0 | Skip:0 | Fail:0"
+    statusLbl.Parent = frame
+    hudRefs.Status = statusLbl
+
+    -- Paste extra/new codes box (supports multiple codes separated by space, comma, or newline)
+    local codeBox = Instance.new("TextBox")
+    codeBox.Size = UDim2.new(1, -16, 0, 46)
+    codeBox.Position = UDim2.fromOffset(8, 60)
+    codeBox.BackgroundColor3 = Color3.fromRGB(26, 32, 44)
+    codeBox.BorderSizePixel = 0
+    codeBox.ClearTextOnFocus = false
+    codeBox.MultiLine = true
+    codeBox.TextWrapped = true
+    codeBox.Font = Enum.Font.Code
+    codeBox.TextSize = 10
+    codeBox.TextXAlignment = Enum.TextXAlignment.Left
+    codeBox.TextYAlignment = Enum.TextYAlignment.Top
+    codeBox.TextColor3 = Color3.fromRGB(240, 244, 248)
+    codeBox.PlaceholderColor3 = Color3.fromRGB(130, 140, 158)
+    codeBox.PlaceholderText = "Paste extra codes here (newline / comma)..."
+    codeBox.Text = ""
+    codeBox.Parent = frame
+    Instance.new("UICorner", codeBox).CornerRadius = UDim.new(0, 5)
+    hudRefs.CodeBox = codeBox
+
+    local function makeBtn(label, x, w, bg, cb)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.fromOffset(w, 24)
+        btn.Position = UDim2.fromOffset(x, 114)
+        btn.BackgroundColor3 = bg
+        btn.BorderSizePixel = 0
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 10
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        btn.Text = label
+        btn.Parent = frame
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+        trackConn(btn.MouseButton1Click:Connect(cb))
+        return btn
+    end
+
+    hudRefs.RunBtn = makeBtn("REDEEM ALL", 8, 92, Color3.fromRGB(22, 148, 102), function()
+        if not isRunning then
+            runRedeemAll()
+        end
+    end)
+
+    makeBtn("STOP", 106, 56, Color3.fromRGB(185, 54, 62), function()
+        isRunning = false
+        runToken += 1
+        stats.LastMsg = "Stopped"
+        refreshHud()
+    end)
+
+    makeBtn("RESET CACHE", 168, 76, Color3.fromRGB(70, 80, 100), function()
+        clearCache()
+        stats.LastMsg = "Cache cleared"
+        refreshHud()
+    end)
+
+    hudGui.Parent = parent
+    refreshHud()
+end
+
+--// Hotkey to Toggle HUD (F7)
+trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == Enum.KeyCode.F7 and hudGui then
+        hudGui.Enabled = not hudGui.Enabled
+    end
+end))
+
+--// Public API
+local API = {}
+
+function API.RedeemAll(extraCodes)
+    runRedeemAll(extraCodes)
+end
+
+function API.RedeemOne(code)
+    if type(code) ~= "string" or code == "" then return "ERROR", "Empty code" end
+    return redeemSingleCode(code)
+end
+
+function API.AddCodes(input)
+    local parsed = type(input) == "table" and input or parseCodesFromText(tostring(input or ""))
+    for _, c in ipairs(parsed) do
+        customCodes[#customCodes + 1] = c
+    end
+    return #parsed
+end
+
+function API.Stop()
+    isRunning = false
+    runToken += 1
+    stats.LastMsg = "Stopped"
+    refreshHud()
+end
+
+function API.ClearHistory()
+    clearCache()
+    stats.LastMsg = "Cache cleared"
+    refreshHud()
+end
+
+function API.ToggleHUD()
+    if hudGui then
+        hudGui.Enabled = not hudGui.Enabled
+    end
+end
+
+function API.Destroy()
+    isAlive = false
+    isRunning = false
+    runToken += 1
+    for i = 1, #connections do
+        pcall(function() connections[i]:Disconnect() end)
+    end
+    table.clear(connections)
+    if hudGui then
+        pcall(function() hudGui:Destroy() end)
+        hudGui = nil
+    end
+    _G.AutoRedeemCodes = nil
+end
+
+_G.AutoRedeemCodes = API
+
+--// Boot
+loadCache()
+buildHUD()
+if CONFIG.AutoStart then
+    runRedeemAll()
+end
+print("[AutoRedeemCodes] Ready | Press F7 to toggle HUD.")
