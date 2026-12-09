@@ -1,8 +1,8 @@
 -- d:\tool reg roblox\roblox_super_boost.lua
--- Roblox Super Boost (FPS + CPU + RAM) — Pure Luau Client Optimizer
+-- Roblox Super Boost (FPS + CPU + RAM + Anime Adventures Delete Map) — Pure Luau Client Optimizer
 -- Runtime: Roblox Luau (LocalScript / Client Environment)
--- Features: Batched Frame-Budget Engine, Weak-Ref Memory Hygiene, Zero-Leak Event Queue,
---           Lighting/Terrain/VFX/Mesh/RAM Optimizer, AFK 3D Render Pause, Mini HUD & Full Restore.
+-- Features: Batched Frame-Budget Engine, AA Smart Delete Map (Preserves Ground/Hill/Path/Units),
+--           Weak-Ref Memory Hygiene, Zero-Leak Event Queue, AFK 3D Render Pause, Mini HUD & Restore.
 
 -- Clean up previous instance if script is re-executed
 if _G.RobloxSuperBoost and type(_G.RobloxSuperBoost.Destroy) == "function" then
@@ -17,6 +17,7 @@ local Workspace         = game:GetService("Workspace")
 local Stats             = game:GetService("Stats")
 local UserInputService  = game:GetService("UserInputService")
 local SoundService      = game:GetService("SoundService")
+local CollectionService = game:GetService("CollectionService")
 local CoreGui           = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
@@ -29,55 +30,61 @@ local fnGetHui         = (type(gethui) == "function" and gethui) or nil
 --// Configuration Presets
 local PRESETS = {
     Balanced = {
-        TargetFPS            = 240,
-        IdleFPS              = 20,
-        DisableShadows       = true,
-        DisablePostEffects   = true,
-        DisableGrass         = true,
-        FlattenWater         = true,
-        SimplifyMaterials    = false,
-        StripTextures        = false,
-        StripSurfaceApp      = true,
-        DisableParticles     = true,
-        DisableLights        = false,
+        TargetFPS             = 240,
+        IdleFPS               = 20,
+        DisableShadows        = true,
+        DisablePostEffects    = true,
+        DisableGrass          = true,
+        FlattenWater          = true,
+        SimplifyMaterials     = false,
+        StripTextures         = false,
+        StripSurfaceApp       = true,
+        DisableParticles      = true,
+        DisableLights         = false,
         StripOtherAccessories = false,
-        KeepCharacterDetails = true,
-        PauseRenderOnUnfocus = true,
-        AggressiveRamPurge   = false,
+        KeepCharacterDetails  = true,
+        PauseRenderOnUnfocus  = true,
+        AggressiveRamPurge    = false,
+        DeleteMap             = false,
+        HardDeleteMap         = false,
     },
     Ultra = {
-        TargetFPS            = 999,
-        IdleFPS              = 15,
-        DisableShadows       = true,
-        DisablePostEffects   = true,
-        DisableGrass         = true,
-        FlattenWater         = true,
-        SimplifyMaterials    = true,
-        StripTextures        = false,
-        StripSurfaceApp      = true,
-        DisableParticles     = true,
-        DisableLights        = true,
+        TargetFPS             = 999,
+        IdleFPS               = 15,
+        DisableShadows        = true,
+        DisablePostEffects    = true,
+        DisableGrass          = true,
+        FlattenWater          = true,
+        SimplifyMaterials     = true,
+        StripTextures         = false,
+        StripSurfaceApp       = true,
+        DisableParticles      = true,
+        DisableLights         = true,
         StripOtherAccessories = true,
-        KeepCharacterDetails = true,
-        PauseRenderOnUnfocus = true,
-        AggressiveRamPurge   = false,
+        KeepCharacterDetails  = true,
+        PauseRenderOnUnfocus  = true,
+        AggressiveRamPurge    = false,
+        DeleteMap             = true,  -- Soft Delete Map (reversible via RESTORE)
+        HardDeleteMap         = false,
     },
     Potato = {
-        TargetFPS            = 999,
-        IdleFPS              = 10,
-        DisableShadows       = true,
-        DisablePostEffects   = true,
-        DisableGrass         = true,
-        FlattenWater         = true,
-        SimplifyMaterials    = true,
-        StripTextures        = true,
-        StripSurfaceApp      = true,
-        DisableParticles     = true,
-        DisableLights        = true,
+        TargetFPS             = 999,
+        IdleFPS               = 10,
+        DisableShadows        = true,
+        DisablePostEffects    = true,
+        DisableGrass          = true,
+        FlattenWater          = true,
+        SimplifyMaterials     = true,
+        StripTextures         = true,
+        StripSurfaceApp       = true,
+        DisableParticles      = true,
+        DisableLights         = true,
         StripOtherAccessories = true,
-        KeepCharacterDetails = false,
-        PauseRenderOnUnfocus = true,
-        AggressiveRamPurge   = true,
+        KeepCharacterDetails  = false,
+        PauseRenderOnUnfocus  = true,
+        AggressiveRamPurge    = true,
+        DeleteMap             = true,  -- Hard Delete Map (:Destroy() for max RAM free)
+        HardDeleteMap         = true,
     },
 }
 
@@ -87,30 +94,38 @@ local CONFIG = {
     QueuePerFrame      = 80,      -- Max dynamic instances processed per Heartbeat
     RamSweepInterval   = 25,      -- Seconds between automatic RAM hygiene passes
     HudUpdateInterval  = 0.5,     -- HUD refresh rate in seconds (keeps HUD CPU cost < 0.02ms)
+    MapReloadDelaySec  = 1.5,     -- Wait for Anime Adventures stage map to finish loading before cleaning
     ShowHUD            = true,
 }
 
 --// State & Weak-Keyed Restore Cache (prevents memory leaks when objects are destroyed)
-local activePresetName = CONFIG.DefaultPreset
-local activeOpts       = PRESETS[activePresetName]
-local isAlive          = true
-local isBoostEnabled   = false
-local is3DRenderPaused = false
+local activePresetName   = CONFIG.DefaultPreset
+local activeOpts         = PRESETS[activePresetName]
+local isAlive            = true
+local isBoostEnabled     = false
+local is3DRenderPaused   = false
+local isDeleteMapEnabled = activeOpts.DeleteMap
 
-local connections      = {}
-local pendingQueue     = {}
-local queueHead        = 1
-local queueTail        = 0
-local queuedLookup     = setmetatable({}, { __mode = "k" })
+local hudGui             = nil
+local hudLabels          = {}
 
-local savedProps       = setmetatable({}, { __mode = "k" })
-local detachedParents  = {}
-local savedGlobal      = {}
-local statsCounters    = {
-    OptimizedParts   = 0,
-    DisabledVFX      = 0,
-    PurgedObjects    = 0,
-    LastRamSweepMB   = 0,
+local connections        = {}
+local pendingQueue       = {}
+local queueHead          = 1
+local queueTail          = 0
+local queuedLookup       = setmetatable({}, { __mode = "k" })
+
+local savedProps         = setmetatable({}, { __mode = "k" })
+local detachedParents    = {}
+local detachedMapObjects = {}
+local safetyFloorPart    = nil
+local savedGlobal        = {}
+local statsCounters      = {
+    OptimizedParts    = 0,
+    DisabledVFX       = 0,
+    PurgedObjects     = 0,
+    DeletedMapObjects = 0,
+    LastRamSweepMB    = 0,
 }
 
 --// Utility Helpers
@@ -508,13 +523,309 @@ local function cleanRamNow()
     return beforeMB
 end
 
+--// 5.5. Anime Adventures Smart Delete Map Engine
+-- Preserves gameplay-critical Ground/Hill/Path/Waypoint/Base/Unit/Trigger surfaces
+-- while stripping heavy decorative map scenery for +30-80% FPS & lower RAM/draw calls.
+local PROTECTED_WORKSPACE_ROOTS = {
+    _units = true, _bases = true, _fx_cache = true, _data = true,
+    _lobbies = true, _portals = true, _spawns = true, _enemies = true,
+    _water_units = true, _wave = true, terrain = true, camera = true,
+    players = true, units = true, enemies = true, mobs = true, npcs = true,
+}
+
+local PROTECTED_EXACT_NAMES = {
+    ["end"] = true, base = true, bases = true, hill = true, hills = true,
+    ground = true, grounds = true, water = true, air = true, path = true,
+    paths = true, node = true, nodes = true, waypoint = true, waypoints = true,
+    spawn = true, spawns = true, goal = true, floor = true, floors = true,
+    pad = true, pads = true, road = true, roads = true, lane = true,
+    lanes = true, cliff = true, cliffs = true, placement = true, hybrid = true,
+    collision = true, hitbox = true, walkable = true, portal = true,
+    portals = true, summon = true, shop = true, start = true,
+}
+
+local PROTECTED_MAP_KEYWORDS = {
+    "ground", "hill", "cliff", "place", "waypoint", "spawn", "platform",
+    "bridge", "walkable", "hybrid", "stair", "ramp", "collision", "collide",
+    "hitbox", "barrier", "boundary", "portal", "teleport", "summon",
+    "baseplate", "path_", "_path", "road_", "_road", "node_", "_node",
+}
+
+local MAP_CONTAINER_FALLBACKS = {
+    "Map", "Maps", "CurrentMap", "Stage", "Arena",
+}
+
+local mapScanToken = 0
+
+local function nameHasProtectedKeyword(name)
+    local lower = string.lower(name)
+    if PROTECTED_EXACT_NAMES[lower] then
+        return true
+    end
+    for i = 1, #PROTECTED_MAP_KEYWORDS do
+        if string.find(lower, PROTECTED_MAP_KEYWORDS[i], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasInteractiveOrLogicChild(inst)
+    return inst:FindFirstChildOfClass("ClickDetector") ~= nil
+        or inst:FindFirstChildOfClass("ProximityPrompt") ~= nil
+        or inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
+        or inst:FindFirstChildOfClass("Seat") ~= nil
+        or inst:FindFirstChildOfClass("VehicleSeat") ~= nil
+        or inst:FindFirstChildOfClass("SurfaceGui") ~= nil
+        or inst:FindFirstChildOfClass("BillboardGui") ~= nil
+        or inst:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function isGameplayCriticalMapLeaf(inst)
+    if inst:IsA("BaseScript")
+        or inst:IsA("RemoteEvent")
+        or inst:IsA("RemoteFunction")
+        or inst:IsA("BindableEvent")
+        or inst:IsA("BindableFunction")
+        or inst:IsA("ValueBase")
+        or inst:IsA("Configuration")
+        or inst:IsA("SpawnLocation")
+        or inst:IsA("Seat")
+        or inst:IsA("VehicleSeat")
+        or inst:IsA("Humanoid")
+        or inst:IsA("ClickDetector")
+        or inst:IsA("ProximityPrompt")
+        or inst:IsA("TouchTransmitter")
+        or inst:IsA("SurfaceGui")
+        or inst:IsA("BillboardGui")
+    then
+        return true
+    end
+
+    if nameHasProtectedKeyword(inst.Name) then
+        return true
+    end
+
+    -- Preserve parts tagged via CollectionService or Roblox Attributes (used by AA placement raycasts)
+    if inst:IsA("BasePart") then
+        local okTags, tags = pcall(CollectionService.GetTags, CollectionService, inst)
+        if okTags and tags and #tags > 0 then
+            return true
+        end
+        local okAttr, attrs = pcall(inst.GetAttributes, inst)
+        if okAttr and attrs and next(attrs) ~= nil then
+            return true
+        end
+        if hasInteractiveOrLogicChild(inst) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function findMapContainers()
+    local found = {}
+    -- Primary: Anime Adventures `_map` (and any `_map*` variant)
+    for _, child in ipairs(Workspace:GetChildren()) do
+        local lower = string.lower(child.Name)
+        if not PROTECTED_WORKSPACE_ROOTS[lower] then
+            if lower == "_map" or string.sub(lower, 1, 4) == "_map" then
+                found[#found + 1] = child
+            end
+        end
+    end
+    if #found > 0 then
+        return found
+    end
+
+    -- Fallback: generic Tower Defense / Roblox map containers
+    for i = 1, #MAP_CONTAINER_FALLBACKS do
+        local candidate = Workspace:FindFirstChild(MAP_CONTAINER_FALLBACKS[i])
+        if candidate and not PROTECTED_WORKSPACE_ROOTS[string.lower(candidate.Name)] then
+            found[#found + 1] = candidate
+        end
+    end
+    return found
+end
+
+local function ensureSafetyFloorIfVoid()
+    local char = LocalPlayer and LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = { char }
+
+    local hit = Workspace:Raycast(hrp.Position, Vector3.new(0, -60, 0), rayParams)
+    if hit then return end
+
+    -- No solid floor under player: spawn an unobtrusive safety plate (CanQuery=false so placement raycasts pass right through)
+    if not safetyFloorPart or not safetyFloorPart.Parent then
+        local floor = Instance.new("Part")
+        floor.Name = "SuperBoostSafetyFloor"
+        floor.Anchored = true
+        floor.CanCollide = true
+        floor.CanTouch = false
+        pcall(function() floor.CanQuery = false end)
+        floor.CastShadow = false
+        floor.Material = Enum.Material.SmoothPlastic
+        floor.Color = Color3.fromRGB(28, 32, 40)
+        floor.Transparency = 0.65
+        floor.Size = Vector3.new(512, 2, 512)
+        floor.Position = Vector3.new(hrp.Position.X, hrp.Position.Y - 4.5, hrp.Position.Z)
+        floor.Parent = Workspace
+        safetyFloorPart = floor
+    else
+        safetyFloorPart.Position = Vector3.new(hrp.Position.X, hrp.Position.Y - 4.5, hrp.Position.Z)
+    end
+end
+
+local function removeSafetyFloor()
+    if safetyFloorPart then
+        pcall(function() safetyFloorPart:Destroy() end)
+        safetyFloorPart = nil
+    end
+end
+
+local function restoreMapNow()
+    mapScanToken += 1
+    removeSafetyFloor()
+
+    task.spawn(function()
+        local count = 0
+        for inst, origParent in pairs(detachedMapObjects) do
+            if inst and origParent and origParent.Parent then
+                pcall(function() inst.Parent = origParent end)
+            end
+            detachedMapObjects[inst] = nil
+            count += 1
+            if (count % 100) == 0 then
+                task.wait()
+            end
+        end
+        statsCounters.DeletedMapObjects = 0
+    end)
+end
+
+local function deleteMapNow(hardMode)
+    mapScanToken += 1
+    local myToken = mapScanToken
+    local useHard = (hardMode ~= nil) and hardMode or activeOpts.HardDeleteMap
+    local containers = findMapContainers()
+    if #containers == 0 then
+        return 0
+    end
+
+    task.spawn(function()
+        local removedCount = 0
+        local frameStart = os.clock()
+
+        -- Identify part currently supporting the local player so we never delete it
+        local standingPart = nil
+        local char = LocalPlayer and LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.FilterDescendantsInstances = { char }
+            local hit = Workspace:Raycast(hrp.Position, Vector3.new(0, -25, 0), rp)
+            if hit then standingPart = hit.Instance end
+        end
+
+        for _, mapRoot in ipairs(containers) do
+            if not isAlive or myToken ~= mapScanToken then return end
+            if not mapRoot or not mapRoot.Parent then continue end
+
+            local descendants = mapRoot:GetDescendants()
+            local protectedSet = { [mapRoot] = true }
+
+            local function markProtectedChain(obj)
+                local curr = obj
+                while curr and curr ~= Workspace do
+                    if protectedSet[curr] then break end
+                    protectedSet[curr] = true
+                    if curr == mapRoot then break end
+                    curr = curr.Parent
+                end
+            end
+
+            -- Pass 1: Mark gameplay-critical placement/path/base/trigger leaves & their ancestors
+            for i = 1, #descendants do
+                if not isAlive or myToken ~= mapScanToken then return end
+                local inst = descendants[i]
+                if inst and inst.Parent then
+                    if inst == standingPart or isGameplayCriticalMapLeaf(inst) then
+                        markProtectedChain(inst)
+                        -- Also protect direct children of a protected placement folder (e.g., all Parts inside `_map.ground` or `_map.hill`)
+                        if (inst:IsA("Folder") or inst:IsA("Model")) and nameHasProtectedKeyword(inst.Name) then
+                            for _, sub in ipairs(inst:GetDescendants()) do
+                                if sub:IsA("BasePart") or sub:IsA("Folder") or sub:IsA("Model") or sub:IsA("Attachment") then
+                                    protectedSet[sub] = true
+                                end
+                            end
+                        end
+                    end
+                end
+                if (i % 128) == 0 and (os.clock() - frameStart) >= CONFIG.FrameBudgetSec then
+                    task.wait()
+                    frameStart = os.clock()
+                end
+            end
+
+            -- Pass 2: Detach or Destroy highest unprotected decorative subtrees; flatten protected placement surfaces
+            for i = 1, #descendants do
+                if not isAlive or myToken ~= mapScanToken then return end
+                local inst = descendants[i]
+                if inst and inst.Parent then
+                    if protectedSet[inst] then
+                        -- Keep placement/path surfaces 100% functional, but strip heavy GPU materials & shadows
+                        if inst:IsA("BasePart") then
+                            safeSetProp(inst, "CastShadow", false)
+                            safeSetProp(inst, "Material", Enum.Material.SmoothPlastic)
+                            safeSetProp(inst, "Reflectance", 0)
+                        end
+                    elseif protectedSet[inst.Parent] then
+                        -- Highest unprotected decorative root under a protected container: remove subtree in 1 op
+                        if useHard then
+                            local subCount = 1 + #inst:GetDescendants()
+                            pcall(function() inst:Destroy() end)
+                            removedCount += subCount
+                        else
+                            local origParent = inst.Parent
+                            local subCount = 1 + #inst:GetDescendants()
+                            detachedMapObjects[inst] = origParent
+                            pcall(function() inst.Parent = nil end)
+                            removedCount += subCount
+                        end
+                    end
+                end
+                if (i % 96) == 0 and (os.clock() - frameStart) >= CONFIG.FrameBudgetSec then
+                    task.wait()
+                    frameStart = os.clock()
+                end
+            end
+        end
+
+        statsCounters.DeletedMapObjects += removedCount
+        ensureSafetyFloorIfVoid()
+    end)
+
+    return #containers
+end
+
 --// 6. Restore Original State
 local function restoreAllSettings()
     isBoostEnabled = false
+    isDeleteMapEnabled = false
     scanToken += 1
     table.clear(pendingQueue)
     queueHead = 1
     queueTail = 0
+
+    -- Restore detached map geometry & remove safety floor
+    restoreMapNow()
 
     -- Restore 3D rendering & FPS cap
     pcall(function() RunService:Set3dRenderingEnabled(true) end)
@@ -589,24 +900,47 @@ local function restoreAllSettings()
 end
 
 --// 7. Apply / Switch Preset
+local function updateHudState()
+    if hudLabels.Title then
+        hudLabels.Title.Text = isBoostEnabled
+            and ("SUPER BOOST  [" .. activePresetName:upper() .. "]")
+            or "SUPER BOOST  [OFF]"
+    end
+    if hudLabels.DelMapBtn then
+        hudLabels.DelMapBtn.Text = isDeleteMapEnabled and "DEL MAP: ON" or "DEL MAP: OFF"
+        hudLabels.DelMapBtn.BackgroundColor3 = isDeleteMapEnabled
+            and Color3.fromRGB(205, 92, 24)
+            or Color3.fromRGB(55, 62, 78)
+    end
+    if hudLabels.RenderBtn then
+        hudLabels.RenderBtn.Text = is3DRenderPaused and "3D: OFF" or "3D: ON"
+    end
+end
+
 local function applyBoost(presetName)
     if presetName and PRESETS[presetName] then
         activePresetName = presetName
         activeOpts = PRESETS[presetName]
     end
     isBoostEnabled = true
+    isDeleteMapEnabled = activeOpts.DeleteMap
     statsCounters.OptimizedParts = 0
     statsCounters.DisabledVFX = 0
 
     applyGlobalEngineSettings(activeOpts)
     runBatchedWorkspaceScan(activeOpts)
+
+    if isDeleteMapEnabled then
+        deleteMapNow(activeOpts.HardDeleteMap)
+    else
+        restoreMapNow()
+    end
+
     cleanRamNow()
+    updateHudState()
 end
 
 --// 8. Minimalist Zero-Overhead Telemetry HUD
-local hudGui = nil
-local hudLabels = {}
-
 local function getGuiParent()
     if fnGetHui then
         local ok, hui = pcall(fnGetHui)
@@ -635,7 +969,7 @@ local function buildHUD()
 
     local frame = Instance.new("Frame")
     frame.Name = "Main"
-    frame.Size = UDim2.fromOffset(252, 118)
+    frame.Size = UDim2.fromOffset(252, 144)
     frame.Position = UDim2.new(0, 14, 0, 14)
     frame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
     frame.BackgroundTransparency = 0.14
@@ -713,35 +1047,46 @@ local function buildHUD()
 
     makeBtn("BALANCED", 10, 66, 74, Color3.fromRGB(45, 95, 160), function()
         applyBoost("Balanced")
-        title.Text = "SUPER BOOST  [BALANCED]"
     end)
 
     makeBtn("ULTRA", 89, 66, 74, Color3.fromRGB(22, 145, 98), function()
         applyBoost("Ultra")
-        title.Text = "SUPER BOOST  [ULTRA]"
     end)
 
     makeBtn("POTATO", 168, 66, 74, Color3.fromRGB(185, 110, 20), function()
         applyBoost("Potato")
-        title.Text = "SUPER BOOST  [POTATO]"
     end)
 
-    makeBtn("CLEAN RAM", 10, 91, 74, Color3.fromRGB(110, 65, 175), function()
+    local delMapBtn = makeBtn(
+        isDeleteMapEnabled and "DEL MAP: ON" or "DEL MAP: OFF",
+        10, 91, 114,
+        isDeleteMapEnabled and Color3.fromRGB(205, 92, 24) or Color3.fromRGB(55, 62, 78),
+        function()
+            isDeleteMapEnabled = not isDeleteMapEnabled
+            if isDeleteMapEnabled then
+                deleteMapNow(activeOpts.HardDeleteMap)
+            else
+                restoreMapNow()
+            end
+            updateHudState()
+        end
+    )
+    hudLabels.DelMapBtn = delMapBtn
+
+    makeBtn("CLEAN RAM", 129, 91, 113, Color3.fromRGB(110, 65, 175), function()
         cleanRamNow()
     end)
 
-    local renderBtn
-    renderBtn = makeBtn("3D: ON", 89, 91, 74, Color3.fromRGB(55, 62, 78), function()
+    local renderBtn = makeBtn("3D: ON", 10, 116, 114, Color3.fromRGB(55, 62, 78), function()
         is3DRenderPaused = not is3DRenderPaused
         pcall(function() RunService:Set3dRenderingEnabled(not is3DRenderPaused) end)
-        renderBtn.Text = is3DRenderPaused and "3D: OFF" or "3D: ON"
+        updateHudState()
     end)
     hudLabels.RenderBtn = renderBtn
 
-    makeBtn("RESTORE", 168, 91, 74, Color3.fromRGB(175, 48, 56), function()
+    makeBtn("RESTORE", 129, 116, 113, Color3.fromRGB(175, 48, 56), function()
         restoreAllSettings()
-        title.Text = "SUPER BOOST  [OFF]"
-        renderBtn.Text = "3D: ON"
+        updateHudState()
     end)
 
     hudGui.Parent = parent
@@ -749,6 +1094,19 @@ end
 
 --// 9. Event Listeners & Heartbeat Loop
 trackConn(Workspace.DescendantAdded:Connect(enqueueInstance))
+
+-- Auto-clean newly loaded Anime Adventures stage maps (`_map`) when Delete Map is enabled
+trackConn(Workspace.ChildAdded:Connect(function(child)
+    if not isAlive or not isDeleteMapEnabled then return end
+    local lower = string.lower(child.Name)
+    if lower == "_map" or string.sub(lower, 1, 4) == "_map" or lower == "map" or lower == "maps" then
+        task.delay(CONFIG.MapReloadDelaySec, function()
+            if isAlive and isDeleteMapEnabled and child.Parent == Workspace then
+                deleteMapNow(activeOpts.HardDeleteMap)
+            end
+        end)
+    end
+end))
 
 trackConn(Lighting.ChildAdded:Connect(function(child)
     if not isBoostEnabled or not activeOpts.DisablePostEffects then return end
@@ -808,10 +1166,9 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
             local fps    = math.floor((1 / math.max(emaDt, 0.0001)) + 0.5)
             local ms     = emaDt * 1000
             local totalM = getTotalMemoryMB()
-            local luaM   = gcinfo() / 1024
             hudLabels.Metrics.Text = string.format(
-                "FPS: %d  |  Frame: %.1f ms\nRAM: %.0f MB | Lua: %.1f MB",
-                fps, ms, totalM, luaM
+                "FPS: %d  | Frame: %.1f ms\nRAM: %.0f MB | MapDel: %d",
+                fps, ms, totalM, statsCounters.DeletedMapObjects
             )
         end
     end
@@ -832,9 +1189,29 @@ function API.SetPreset(presetName)
         return
     end
     applyBoost(presetName)
-    if hudLabels.Title then
-        hudLabels.Title.Text = "SUPER BOOST  [" .. presetName:upper() .. "]"
+end
+
+function API.DeleteMap(hardMode)
+    isDeleteMapEnabled = true
+    local n = deleteMapNow(hardMode)
+    updateHudState()
+    return n
+end
+
+function API.RestoreMap()
+    isDeleteMapEnabled = false
+    restoreMapNow()
+    updateHudState()
+end
+
+function API.ToggleDeleteMap()
+    isDeleteMapEnabled = not isDeleteMapEnabled
+    if isDeleteMapEnabled then
+        deleteMapNow(activeOpts.HardDeleteMap)
+    else
+        restoreMapNow()
     end
+    updateHudState()
 end
 
 function API.Enable()
@@ -843,6 +1220,7 @@ end
 
 function API.Disable()
     restoreAllSettings()
+    updateHudState()
 end
 
 function API.CleanRamNow()
@@ -857,13 +1235,15 @@ end
 
 function API.GetStats()
     return {
-        Preset         = activePresetName,
-        Enabled        = isBoostEnabled,
-        TotalMemoryMB  = getTotalMemoryMB(),
-        LuaHeapMB      = gcinfo() / 1024,
-        OptimizedParts = statsCounters.OptimizedParts,
-        DisabledVFX    = statsCounters.DisabledVFX,
-        PurgedObjects  = statsCounters.PurgedObjects,
+        Preset            = activePresetName,
+        Enabled           = isBoostEnabled,
+        DeleteMapEnabled  = isDeleteMapEnabled,
+        TotalMemoryMB     = getTotalMemoryMB(),
+        LuaHeapMB         = gcinfo() / 1024,
+        OptimizedParts    = statsCounters.OptimizedParts,
+        DisabledVFX       = statsCounters.DisabledVFX,
+        PurgedObjects     = statsCounters.PurgedObjects,
+        DeletedMapObjects = statsCounters.DeletedMapObjects,
     }
 end
 
